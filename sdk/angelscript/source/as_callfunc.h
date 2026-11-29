@@ -125,6 +125,8 @@ struct asSSystemFunctionInterface
 		short off;         // argument offset on the stack
 	};
 	asCArray<SClean>     cleanArgs;
+	// 固定 generic 签名各参数在 AS 栈上的双字偏移，不保存实参值或类型。
+	asCArray<int>        genericArgOffsets;
 
 	asSSystemFunctionInterface()
 	{ 
@@ -156,6 +158,7 @@ struct asSSystemFunctionInterface
 
 		paramAutoHandles.SetLength(0);
 		cleanArgs.SetLength(0);
+		genericArgOffsets.SetLength(0);
 	}
 
 	asSSystemFunctionInterface &operator=(const asSSystemFunctionInterface &in)
@@ -177,6 +180,7 @@ struct asSSystemFunctionInterface
 		nativeSimpleCall    = in.nativeSimpleCall;
 
 		cleanArgs           = in.cleanArgs;
+		genericArgOffsets   = in.genericArgOffsets;
 		paramAutoHandles    = in.paramAutoHandles;
 
 		return *this;

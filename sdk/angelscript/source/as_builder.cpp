@@ -3256,7 +3256,7 @@ void asCBuilder::CompileInterfaces()
 				if( !found )
 				{
 					// Add the method
-					intfType->methods.PushLast(baseFunc->id);
+					intfType->AppendMethod(baseFunc->id, baseFunc->name);
 					baseFunc->AddRefInternal();
 				}
 			}
@@ -3592,7 +3592,7 @@ void asCBuilder::CompileClasses(asUINT numTempl)
 							}
 
 							// Move the function from the methods array to the virtualFunctionTable
-							ot->methods.RemoveIndex(d);
+							ot->RemoveMethod(d);
 							ot->virtualFunctionTable.PushLast(derivedFunc);
 							found = true;
 							break;
@@ -3618,7 +3618,7 @@ void asCBuilder::CompileClasses(asUINT numTempl)
 							}
 
 							// Move the function from the methods array to the virtualFunctionTable
-							ot->methods.RemoveIndex(d);
+							ot->RemoveMethod(d);
 							ot->virtualFunctionTable.PushLast(derivedFunc);
 							found = true;
 							break;
@@ -3635,7 +3635,7 @@ void asCBuilder::CompileClasses(asUINT numTempl)
 					CheckForConflictsDueToDefaultArgs(decl->script, decl->node, baseType->virtualFunctionTable[m], ot);
 				}
 
-				ot->methods.PushLast(baseType->methods[m]);
+				ot->AppendMethod(baseType->methods[m], baseFunc->name);
 				engine->scriptFunctions[baseType->methods[m]]->AddRefInternal();
 			}
 		}
@@ -3649,12 +3649,12 @@ void asCBuilder::CompileClasses(asUINT numTempl)
 				if( func->funcType != asFUNC_VIRTUAL )
 				{
 					// Move the reference from the method list to the virtual function list
-					ot->methods.RemoveIndex(m);
+					ot->RemoveMethod(m);
 					ot->virtualFunctionTable.PushLast(func);
 
 					// Substitute the function description in the method list for a virtual method
 					// Make sure the methods are in the same order as the virtual function table
-					ot->methods.PushLast(CreateVirtualFunction(func, (int)ot->virtualFunctionTable.GetLength() - 1));
+					ot->AppendMethod(CreateVirtualFunction(func, (int)ot->virtualFunctionTable.GetLength() - 1), func->name);
 					m--;
 				}
 			}
@@ -5798,7 +5798,7 @@ int asCBuilder::RegisterScriptFunction(asCScriptNode *node, asCScriptCode *file,
 					WriteError(TXT_CANNOT_DEFINE_FUNC_THAT_IS_DELETED, file, node);
 			}
 
-			objType->methods.PushLast(funcId);
+			objType->AppendMethod(funcId, f->name);
 		}
 	}
 

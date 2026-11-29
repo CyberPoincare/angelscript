@@ -623,6 +623,32 @@ static void CScriptDictionary_opIndex_const_Generic(asIScriptGeneric *gen)
 //-------------------------------------------------------------------------
 // CScriptDictValue
 
+CScriptDictValue::CScriptDictValue(asIScriptEngine *engine, int stringTypeId, std::shared_ptr<JavaStringStorage> storage)
+	: m_valueObj(const_cast<std::string*>(&storage->GetString())), m_engine(engine),
+	  m_typeId(stringTypeId), m_sharedJavaString(true), m_objectIdentity(std::move(storage))
+{
+}
+
+void CScriptDictValue::SetObjectIdentity(std::shared_ptr<void> identity) const
+{
+	if( !m_sharedJavaString )
+	{
+		m_objectIdentity = std::move(identity);
+		return;
+	}
+	if( GetObjectIdentity() == identity ) return;
+	// 写入另一身份的调用方取得私有值槽，不改变其他持有方所见的 Java String。
+	void *copy = m_engine->CreateScriptObjectCopy(m_valueObj, m_engine->GetTypeInfoById(m_typeId));
+	if( !copy )
+	{
+		if( auto *ctx = asGetActiveContext() ) ctx->SetException("Cannot create copy of object");
+		return;
+	}
+	m_valueObj = copy;
+	m_sharedJavaString = false;
+	m_objectIdentity = std::move(identity);
+}
+
 CScriptDictValue::CScriptDictValue(asIScriptEngine *engine, void *value, int typeId)
 {
 	m_valueObj = 0;
@@ -655,6 +681,8 @@ CScriptDictValue::CScriptDictValue(CScriptDictValue &&other) noexcept
 	m_engine         = other.m_engine;
 	m_typeId         = other.m_typeId;
 	m_borrowedObjectHandle = other.m_borrowedObjectHandle;
+	m_sharedJavaString = other.m_sharedJavaString;
+	other.m_sharedJavaString = false;
 	other.m_valueObj = 0;
 	other.m_typeId   = 0;
 	other.m_borrowedObjectHandle = false;
@@ -704,6 +732,8 @@ CScriptDictValue &CScriptDictValue::operator=(CScriptDictValue &&other) noexcept
 	m_engine         = other.m_engine;
 	m_typeId         = other.m_typeId;
 	m_borrowedObjectHandle = other.m_borrowedObjectHandle;
+	m_sharedJavaString = other.m_sharedJavaString;
+	other.m_sharedJavaString = false;
 	other.m_valueObj = 0;
 	other.m_typeId   = 0;
 	other.m_borrowedObjectHandle = false;
@@ -713,6 +743,15 @@ CScriptDictValue &CScriptDictValue::operator=(CScriptDictValue &&other) noexcept
 
 void CScriptDictValue::FreeValue()
 {
+	if( m_sharedJavaString )
+	{
+		// 最后一个 Java 引用可触发 ReferenceQueue 回调，退休时先清空槽中的借用地址。
+		auto retired = std::move(m_objectIdentity);
+		m_valueObj = 0;
+		m_typeId = 0;
+		m_sharedJavaString = false;
+		return;
+	}
 	m_objectIdentity.reset();
 	// If it is a handle or a ref counted object, call release
 	if( m_typeId & asTYPEID_MASK_OBJECT )
@@ -799,6 +838,18 @@ void CScriptDictValue::Set(CScriptDictValue &value)
 		return;
 	}
 	assert(m_engine == value.m_engine);
+	if( value.m_sharedJavaString )
+	{
+		// 先保住原 String 再退休旧槽，析构回调不能使输入悬空。
+		auto storage = value.GetJavaStringStorage();
+		const int typeId = value.m_typeId;
+		FreeValue();
+		m_sharedJavaString = true;
+		m_typeId = typeId;
+		m_valueObj = const_cast<std::string*>(&storage->GetString());
+		m_objectIdentity = std::move(storage);
+		return;
+	}
 	if( value.m_typeId & asTYPEID_OBJHANDLE )
 		Set((void*)&value.m_valueObj, value.m_typeId);
 	else if( value.m_typeId & asTYPEID_MASK_OBJECT )

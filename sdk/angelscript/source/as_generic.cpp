@@ -43,9 +43,6 @@
 
 BEGIN_AS_NAMESPACE
 
-// TODO: runtime optimize: The access to the arguments should be optimized so that code 
-//                         doesn't have to count the position of the argument with every call
-
 // internal
 asCGeneric::asCGeneric(asCScriptEngine *engine, asCScriptFunction *sysFunction, void *currentObject, asDWORD *stackPointer)
 {
@@ -100,6 +97,18 @@ int asCGeneric::GetArgCount() const
 	return (int)sysFunction->parameterTypes.GetLength();
 }
 
+int asCGeneric::GetArgOffset(asUINT arg) const
+{
+	if( arg == 0 ) return 0;
+	const asCArray<int> &offsets = sysFunction->sysFuncIntf->genericArgOffsets;
+	if( arg < offsets.GetLength() ) return offsets[arg];
+	// 宿主在引擎 Prepare 之前直接调用注册行为时，保留 SDK 的现场计算。
+	int offset = 0;
+	for( asUINT n = 0; n < arg; ++n )
+		offset += sysFunction->parameterTypes[n].GetSizeOnStackDWords();
+	return offset;
+}
+
 // interface
 asBYTE asCGeneric::GetArgByte(asUINT arg)
 {
@@ -115,9 +124,7 @@ asBYTE asCGeneric::GetArgByte(asUINT arg)
 		return 0;
 
 	// Determine the position of the argument
-	int offset = 0;
-	for( asUINT n = 0; n < arg; n++ )
-		offset += sysFunction->parameterTypes[n].GetSizeOnStackDWords();
+	int offset = GetArgOffset(arg);
 
 	// Get the value
 	return *(asBYTE*)&stackPointer[offset];
@@ -138,9 +145,7 @@ asWORD asCGeneric::GetArgWord(asUINT arg)
 		return 0;
 
 	// Determine the position of the argument
-	int offset = 0;
-	for( asUINT n = 0; n < arg; n++ )
-		offset += sysFunction->parameterTypes[n].GetSizeOnStackDWords();
+	int offset = GetArgOffset(arg);
 
 	// Get the value
 	return *(asWORD*)&stackPointer[offset];
@@ -161,9 +166,7 @@ asDWORD asCGeneric::GetArgDWord(asUINT arg)
 		return 0;
 
 	// Determine the position of the argument
-	int offset = 0;
-	for( asUINT n = 0; n < arg; n++ )
-		offset += sysFunction->parameterTypes[n].GetSizeOnStackDWords();
+	int offset = GetArgOffset(arg);
 
 	// Get the value
 	return *(asDWORD*)&stackPointer[offset];
@@ -184,9 +187,7 @@ asQWORD asCGeneric::GetArgQWord(asUINT arg)
 		return 0;
 
 	// Determine the position of the argument
-	int offset = 0;
-	for( asUINT n = 0; n < arg; n++ )
-		offset += sysFunction->parameterTypes[n].GetSizeOnStackDWords();
+	int offset = GetArgOffset(arg);
 
 	// Get the value
 	return *(asQWORD*)(&stackPointer[offset]);
@@ -207,9 +208,7 @@ float asCGeneric::GetArgFloat(asUINT arg)
 		return 0;
 
 	// Determine the position of the argument
-	int offset = 0;
-	for( asUINT n = 0; n < arg; n++ )
-		offset += sysFunction->parameterTypes[n].GetSizeOnStackDWords();
+	int offset = GetArgOffset(arg);
 
 	// Get the value
 	return *(float*)(&stackPointer[offset]);
@@ -230,9 +229,7 @@ double asCGeneric::GetArgDouble(asUINT arg)
 		return 0;
 
 	// Determine the position of the argument
-	int offset = 0;
-	for( asUINT n = 0; n < arg; n++ )
-		offset += sysFunction->parameterTypes[n].GetSizeOnStackDWords();
+	int offset = GetArgOffset(arg);
 
 	// Get the value
 	return *(double*)(&stackPointer[offset]);
@@ -250,9 +247,7 @@ void *asCGeneric::GetArgAddress(asUINT arg)
 		return 0;
 
 	// Determine the position of the argument
-	int offset = 0;
-	for( asUINT n = 0; n < arg; n++ )
-		offset += sysFunction->parameterTypes[n].GetSizeOnStackDWords();
+	int offset = GetArgOffset(arg);
 
 	// Get the value
 	return (void*)*(asPWORD*)(&stackPointer[offset]);
@@ -270,9 +265,7 @@ void *asCGeneric::GetArgObject(asUINT arg)
 		return 0;
 
 	// Determine the position of the argument
-	int offset = 0;
-	for( asUINT n = 0; n < arg; n++ )
-		offset += sysFunction->parameterTypes[n].GetSizeOnStackDWords();
+	int offset = GetArgOffset(arg);
 
 	// Get the value
 	return *(void**)(&stackPointer[offset]);
@@ -285,9 +278,7 @@ void *asCGeneric::GetAddressOfArg(asUINT arg)
 		return 0;
 
 	// Determine the position of the argument
-	int offset = 0;
-	for( asUINT n = 0; n < arg; n++ )
-		offset += sysFunction->parameterTypes[n].GetSizeOnStackDWords();
+	int offset = GetArgOffset(arg);
 
 	// For object variables it's necessary to dereference the pointer to get the address of the value
 	if( !sysFunction->parameterTypes[arg].IsReference() && 
@@ -316,9 +307,7 @@ int asCGeneric::GetArgTypeId(asUINT arg, asDWORD *flags) const
 		return engine->GetTypeIdFromDataType(*dt);
 	else
 	{
-		int offset = 0;
-		for( asUINT n = 0; n < arg; n++ )
-			offset += sysFunction->parameterTypes[n].GetSizeOnStackDWords();
+		int offset = GetArgOffset(arg);
 
 		// Skip the actual value to get to the type id
 		offset += AS_PTR_SIZE;

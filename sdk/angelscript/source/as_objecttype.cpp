@@ -619,6 +619,29 @@ void asCObjectType::ReleaseAllProperties()
 }
 
 // internal
+void asCObjectType::AppendMethod(int id, const asCString &methodName)
+{
+	const asUINT slot = asUINT(methods.GetLength());
+	methods.PushLast(id);
+	if( methodName == "opCast" || methodName == "opImplCast" )
+		refCastMethodSlots.PushLast(slot);
+}
+
+void asCObjectType::RemoveMethod(asUINT index)
+{
+	methods.RemoveIndex(index);
+	for( asUINT n = 0; n < refCastMethodSlots.GetLength(); )
+	{
+		if( refCastMethodSlots[n] == index )
+			refCastMethodSlots.RemoveIndex(n);
+		else
+		{
+			if( refCastMethodSlots[n] > index ) --refCastMethodSlots[n];
+			++n;
+		}
+	}
+}
+
 void asCObjectType::ReleaseAllFunctions()
 {
 	beh.factory     = 0;
@@ -661,6 +684,7 @@ void asCObjectType::ReleaseAllFunctions()
 			engine->scriptFunctions[methods[c]]->ReleaseInternal();
 	}
 	methods.SetLength(0);
+	refCastMethodSlots.SetLength(0);
 
 	for( asUINT d = 0; d < virtualFunctionTable.GetLength(); d++ )
 	{

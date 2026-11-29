@@ -41,6 +41,7 @@
 
 #include "as_config.h"
 #include "as_atomic.h"
+#include <atomic>
 #include "as_array.h"
 #include "as_string.h"
 #include "as_objecttype.h"
@@ -243,6 +244,8 @@ public:
 	void *                     m_exceptionCallbackObj;
 
 	asCArray<asPWORD> m_userData;
+	// 登记后的槽直到解绑引擎才移除；池只需知道此上下文是否已有槽。
+	std::atomic<bool> m_hasUserData{false};
 
 	// Registers available to JIT compiler functions
 	asSVMRegisters m_regs;

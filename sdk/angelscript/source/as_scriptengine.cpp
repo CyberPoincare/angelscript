@@ -71,6 +71,15 @@ struct ScriptFunctionLookup
 	asCScriptFunction *function = 0;
 };
 thread_local ScriptFunctionLookup scriptFunctionLookups[128];
+// 类型槽与函数槽同属本引擎元数据。每个线程只借用已经命中的活类型，卸载时统一失效。
+struct TypeInfoLookup {
+    const asCScriptEngine *engine = 0;
+    asQWORD epoch = 0;
+    int baseId = 0;
+    asCTypeInfo *type = 0;
+};
+thread_local TypeInfoLookup typeInfoLookups[128];
+
 }
 
 
@@ -1910,7 +1919,7 @@ int asCScriptEngine::RegisterInterfaceMethod(const char *intf, const char *decla
 	// its index in the methods array.
 	func->vfTableIdx = int(func->objectType->methods.GetLength());
 
-	func->objectType->methods.PushLast(func->id);
+	func->objectType->AppendMethod(func->id, func->name);
 
 	func->ComputeSignatureId();
 
@@ -1961,7 +1970,7 @@ int asCScriptEngine::RegisterInterfaceBase(const char *intf, const char *base)
 				{ found = true; break; }
 			if( !found )
 			{
-				derived->methods.PushLast(baseFunc->id);
+				derived->AppendMethod(baseFunc->id, baseFunc->name);
 				baseFunc->AddRefInternal();
 			}
 		}
@@ -3258,7 +3267,7 @@ int asCScriptEngine::RegisterMethodToObjectType(asCObjectType *objectType, const
 	isPrepared = false; // Only set this after the validations have been completed, to avoid unnecessary Prepare in case no change was made
 
 	func->id = GetNextScriptFunctionId();
-	func->objectType->methods.PushLast(func->id);
+	func->objectType->AppendMethod(func->id, func->name);
 	func->accessMask = defaultAccessMask;
 	AddScriptFunction(func);
 
@@ -4009,6 +4018,7 @@ asCObjectType *asCScriptEngine::GetTemplateInstanceType(asCObjectType *templateT
 	}
 
 	ot->methods = templateType->methods;
+	ot->refCastMethodSlots = templateType->refCastMethodSlots;
 	for( n = 0; n < ot->methods.GetLength(); n++ )
 		scriptFunctions[ot->methods[n]]->AddRefInternal();
 
@@ -4614,6 +4624,18 @@ asCFuncdefType *asCScriptEngine::GenerateFuncdefForTemplateObjectInstance(asCObj
 
 void asCScriptEngine::CallObjectMethod(void *obj, int func) const
 {
+	// Starsector：RegisterScriptObject 为当前引擎注册的两个行为只调用这两个成员。
+	// 以实际行为编号分派，宿主类型、插件自定义行为及其 this 调整仍走通用入口。
+	if( func > 0 && func == scriptTypeBehaviours.beh.addref )
+	{
+		static_cast<asCScriptObject*>(obj)->AddRef();
+		return;
+	}
+	if( func > 0 && func == scriptTypeBehaviours.beh.release )
+	{
+		static_cast<asCScriptObject*>(obj)->Release();
+		return;
+	}
 	asCScriptFunction *s = GetScriptFunction(func);
 	asASSERT( s != 0 );
 	CallObjectMethod(obj, s->sysFuncIntf, s);
@@ -5468,25 +5490,13 @@ asCDataType asCScriptEngine::GetDataTypeFromTypeId(int typeId) const
 	if (typeId < 0)
 		return asCDataType();
 
-	int baseId = typeId & (asTYPEID_MASK_OBJECT | asTYPEID_MASK_SEQNBR);
-
 	if( typeId <= asTYPEID_DOUBLE )
 	{
 		eTokenType type[] = {ttVoid, ttBool, ttInt8, ttInt16, ttInt, ttInt64, ttUInt8, ttUInt16, ttUInt, ttUInt64, ttFloat, ttDouble};
 		return asCDataType::CreatePrimitive(type[typeId], false);
 	}
 
-	// First check if the typeId is an object type
-	asCTypeInfo *ot = 0;
-	ACQUIRESHARED(engineRWLock);
-	const asUINT sequence = asUINT(baseId & asTYPEID_MASK_SEQNBR);
-	if( sequence < typeInfoBySequence.GetLength() )
-	{
-		ot = typeInfoBySequence[sequence];
-		// 序号相同而对象种类位不同仍须失败，不能把伪造的类型编号当作有效类型。
-		if( ot && ot->typeId != baseId ) ot = 0;
-	}
-	RELEASESHARED(engineRWLock);
+	asCTypeInfo *ot = static_cast<asCTypeInfo*>(GetTypeInfoById(typeId));
 
 	if( ot )
 	{
@@ -5513,7 +5523,10 @@ void asCScriptEngine::RemoveFromTypeIdMap(asCTypeInfo *type)
 	ACQUIREEXCLUSIVE(engineRWLock);
 	const asUINT sequence = asUINT(type->typeId & asTYPEID_MASK_SEQNBR);
 	if( sequence < typeInfoBySequence.GetLength() && typeInfoBySequence[sequence] == type )
+	{
 		typeInfoBySequence[sequence] = 0;
+		scriptFunctionLookupEpoch.store(nextScriptFunctionLookupEpoch(), std::memory_order_release);
+	}
 	RELEASEEXCLUSIVE(engineRWLock);
 }
 
@@ -5612,9 +5625,9 @@ int asCScriptEngine::RefCastObject(void *obj, asITypeInfo *fromType, asITypeInfo
 	asCScriptFunction *universalCastFunc = 0;
 	asCObjectType *from = CastToObjectType(reinterpret_cast< asCTypeInfo*>(fromType));
 	if( from == 0 ) return asINVALID_ARG;
-	for( asUINT n = 0; n < from->methods.GetLength(); n++ )
+	for( asUINT n = 0; n < from->refCastMethodSlots.GetLength(); n++ )
 	{
-		asCScriptFunction *func = scriptFunctions[from->methods[n]];
+		asCScriptFunction *func = scriptFunctions[from->methods[from->refCastMethodSlots[n]]];
 		if( func->name == "opImplCast" ||
 			(!useOnlyImplicitCast && func->name == "opCast") )
 		{
@@ -6880,13 +6893,26 @@ int asCScriptEngine::DetermineNameAndNamespace(const char *in_name, asSNameSpace
 // interface
 asITypeInfo *asCScriptEngine::GetTypeInfoById(int typeId) const
 {
-	const std::lock_guard<std::recursive_mutex> metadataLock(gcMetadataMutex);
-	asCDataType dt = GetDataTypeFromTypeId(typeId);
+	if( typeId <= asTYPEID_DOUBLE ) return 0;
+	const int baseId = typeId & (asTYPEID_MASK_OBJECT | asTYPEID_MASK_SEQNBR);
+	const asUINT sequence = asUINT(baseId & asTYPEID_MASK_SEQNBR);
+	TypeInfoLookup &cached = typeInfoLookups[sequence % 128];
+	const asQWORD epoch = scriptFunctionLookupEpoch.load(std::memory_order_acquire);
+	if( cached.engine == this && cached.epoch == epoch && cached.baseId == baseId )
+		return cached.type;
 
-	// Is the type id valid?
-	if (!dt.IsValid()) return 0;
-
-	return dt.GetTypeInfo();
+	ACQUIRESHARED(engineRWLock);
+	asCTypeInfo *type = sequence < typeInfoBySequence.GetLength() ? typeInfoBySequence[sequence] : 0;
+	if( type && type->typeId == baseId )
+	{
+		cached.engine = this;
+		cached.epoch = scriptFunctionLookupEpoch.load(std::memory_order_relaxed);
+		cached.baseId = baseId;
+		cached.type = type;
+	}
+	else type = 0;
+	RELEASESHARED(engineRWLock);
+	return type;
 }
 
 // interface

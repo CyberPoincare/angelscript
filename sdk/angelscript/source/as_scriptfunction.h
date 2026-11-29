@@ -383,6 +383,8 @@ public:
 		// Holds type information on both explicitly declared variables and temporary variables
 		// Used during exception handling, byte code serialization, debugging, and context serialization
 		asCArray<asSScriptVariable*>    variables;
+		// 装载或编译后从最终局部变量表派生，不写入 AS 字节码。
+		asCArray<int>                   heapLocalOffsets;
 
 		// Store position, line number pairs for debug information
 		asCArray<int>                   lineNumbers;

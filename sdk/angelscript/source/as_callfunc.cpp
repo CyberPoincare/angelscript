@@ -188,10 +188,12 @@ int PrepareSystemFunctionGeneric(asCScriptFunction *func, asSSystemFunctionInter
 
 	// Prepare the clean up instructions for the function arguments
 	internal->cleanArgs.SetLength(0);
+	internal->genericArgOffsets.SetLength(func->parameterTypes.GetLength());
 	int offset = 0;
 	for( asUINT n = 0; n < func->parameterTypes.GetLength(); n++ )
 	{
 		asCDataType &dt = func->parameterTypes[n];
+		internal->genericArgOffsets[n] = offset;
 
 		if( (dt.IsObject() || dt.IsFuncdef()) && !dt.IsReference() )
 		{

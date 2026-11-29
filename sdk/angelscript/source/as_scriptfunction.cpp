@@ -1158,6 +1158,18 @@ bool asCScriptFunction::IsSignatureExceptNameAndReturnTypeEqual(const asCArray<a
 // internal
 void asCScriptFunction::AddReferences()
 {
+	// Starsector：此处编译和反序列化均已完成栈偏移重定位，按 PrepareScriptFunction
+	// 的原顺序记录须清零的引用槽，调用时不再逐个解引用变量元数据。
+	if( scriptData )
+	{
+		scriptData->heapLocalOffsets.SetLength(0);
+		for( asUINT n = scriptData->variables.GetLength(); n-- > 0; )
+		{
+			const asSScriptVariable *var = scriptData->variables[n];
+			if( var->stackOffset > 0 && var->onHeap && (var->type.IsObject() || var->type.IsFuncdef()) )
+				scriptData->heapLocalOffsets.PushLast(var->stackOffset);
+		}
+	}
 	// This array will be used to make sure we only add the reference to the same resource once
 	// This is especially important for global variables, as it expects the initialization function
 	// to hold only one reference to the variable. However, if the variable is initialized through

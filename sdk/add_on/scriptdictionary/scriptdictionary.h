@@ -72,6 +72,17 @@ public:
 	CScriptDictValue(CScriptDictValue &&other) noexcept;
 #endif
 
+	// Java 宿主已经装箱的不可变 String；AS 取回 string 值时仍独立复制。
+	struct JavaStringStorage {
+		virtual ~JavaStringStorage() = default;
+		virtual const std::string& GetString() const = 0;
+		std::shared_ptr<void> objectIdentity;
+	};
+	CScriptDictValue(asIScriptEngine *engine, int stringTypeId, std::shared_ptr<JavaStringStorage> storage);
+	std::shared_ptr<JavaStringStorage> GetJavaStringStorage() const {
+		return m_sharedJavaString ? std::static_pointer_cast<JavaStringStorage>(m_objectIdentity) : nullptr;
+	}
+
 	// Destructor must not be called without first calling FreeValue, otherwise a memory leak will occur
 	~CScriptDictValue();
 	CScriptDictValue &operator=(const CScriptDictValue &other);
@@ -104,8 +115,10 @@ public:
 
 	// 项目定制：宿主将基本值承接为 Java 包装对象时，复制字典值仍保留同一对象身份。
 	// 此元数据不持有 AS 对象；游戏字段和装箱规则由宿主实现。
-	const std::shared_ptr<void>& GetObjectIdentity() const { return m_objectIdentity; }
-	void SetObjectIdentity(std::shared_ptr<void> identity) const { m_objectIdentity = std::move(identity); }
+	const std::shared_ptr<void>& GetObjectIdentity() const {
+		return m_sharedJavaString ? static_cast<const JavaStringStorage*>(m_objectIdentity.get())->objectIdentity : m_objectIdentity;
+	}
+	void SetObjectIdentity(std::shared_ptr<void> identity) const;
 
 	// Free the stored value
 	void FreeValue();
@@ -121,11 +134,12 @@ protected:
 	{
 		asINT64 m_valueInt;
 		double  m_valueFlt;
-		void   *m_valueObj;
+		mutable void *m_valueObj;
 	};
 	asIScriptEngine* m_engine;
 	int m_typeId;
 	bool m_borrowedObjectHandle = false;
+	mutable bool m_sharedJavaString = false;
 	mutable std::shared_ptr<void> m_objectIdentity;
 };
 

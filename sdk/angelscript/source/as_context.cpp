@@ -273,10 +273,7 @@ bool asCContext::CanReuseForPool() const
 	if( m_engine == 0 || !m_holdEngineRef || m_refCount.get() != 1 ||
 		(m_status != asEXECUTION_FINISHED && m_status != asEXECUTION_UNINITIALIZED) || m_lineCallback || m_exceptionCallback || IsNested() )
 		return false;
-	ACQUIRESHARED(m_engine->engineRWLock);
-	const bool empty = m_userData.GetLength() == 0;
-	RELEASESHARED(m_engine->engineRWLock);
-	return empty;
+	return !m_hasUserData.load(std::memory_order_acquire);
 }
 
 bool asCanReuseContext(asIScriptContext *context)
@@ -375,6 +372,7 @@ void *asCContext::SetUserData(void *data, asPWORD type)
 		}
 	}
 
+	m_hasUserData.store(true, std::memory_order_release);
 	m_userData.PushLast(type);
 	m_userData.PushLast(reinterpret_cast<asPWORD>(data));
 
@@ -856,25 +854,22 @@ int asCContext::Unprepare()
 	if( m_status == asEXECUTION_ACTIVE || m_status == asEXECUTION_SUSPENDED )
 		return asCONTEXT_ACTIVE;
 
-	// Set the context as active so that any clean up code can use access it if desired
-	asCThreadLocalData *tld = asPushActiveContext((asIScriptContext *)this);
-	asDWORD count = m_refCount.get();
-	UNUSED_VAR(count);
-
-	// Only clean the stack if the context was prepared but not executed until the end
-	if( m_status != asEXECUTION_UNINITIALIZED &&
-		m_status != asEXECUTION_FINISHED )
-		CleanStack();
-
+	// Starsector：只有可能清理脚本栈或返回对象时才向线程公布清理上下文。
+	// 接收者仍在退出该作用域后释放，保留其析构重入时可见的原上下文。
+	const bool cleanStack = m_status != asEXECUTION_UNINITIALIZED && m_status != asEXECUTION_FINISHED;
+	if( cleanStack || m_regs.objectRegister ||
+		(m_status == asEXECUTION_FINISHED && m_initialFunction && m_initialFunction->DoesReturnOnStack()) )
+	{
+		asCThreadLocalData *tld = asPushActiveContext(this);
+		asDWORD count = m_refCount.get();
+		UNUSED_VAR(count);
+		if( cleanStack )
+			CleanStack();
+		CleanReturnObject();
+		asASSERT(m_refCount.get() == count);
+		asPopActiveContext(tld, this);
+	}
 	asASSERT( m_needToCleanupArgs == false );
-
-	// Release the returned object (if any)
-	CleanReturnObject();
-
-	// TODO: Unprepare is called during destruction, so nobody
-	//       must be allowed to keep an extra reference
-	asASSERT(m_refCount.get() == count);
-	asPopActiveContext(tld, this);
 
 	// Release the object if it is a script object
 	if( m_initialFunction && m_initialFunction->objectType && (m_initialFunction->objectType->flags & asOBJ_SCRIPT_OBJECT) )
@@ -1600,9 +1595,9 @@ int asCContext::Execute()
 			// Execute as many steps as there were new objects created
 			m_engine->GarbageCollect(asGC_ONE_STEP | asGC_DESTROY_GARBAGE | asGC_DETECT_GARBAGE, gcPosObjects - gcPreObjects);
 		}
-		else if( gcPosObjects > 0 )
+		else if( gcPosObjects > 0 && (!m_engine->gcOwner || m_engine->gc->DueForSharedIdleStep()) )
 		{
-			// Execute at least one step, even if no new objects were created
+			// Java 宿主会逐个进入 getter。图未增长时分摊空闲扫描，分配、增长与显式回收仍按原工作量执行。
 			m_engine->GarbageCollect(asGC_ONE_STEP | asGC_DESTROY_GARBAGE | asGC_DETECT_GARBAGE, 1);
 		}
 	}
@@ -2161,20 +2156,10 @@ void asCContext::PrepareScriptFunction()
 	// Update framepointer
 	m_regs.stackFramePointer = m_regs.stackPointer;
 
-	// Set all object variables to 0 to guarantee that they are null before they are used
-	// Only variables on the heap should be cleared. The rest will be cleared by calling the constructor
-	// TODO: Need a fast way to iterate over this list (perhaps a pointer in variables to give index of next object var, or perhaps just order the array with object types first)
-	for (asUINT n = m_currentFunction->scriptData->variables.GetLength(); n-- > 0; )
-	{
-		asSScriptVariable *var = m_currentFunction->scriptData->variables[n];
-
-		// Don't clear the function arguments
-		if (var->stackOffset <= 0)
-			continue;
-
-		if( var->onHeap && (var->type.IsObject() || var->type.IsFuncdef()) )
-			*(asPWORD*)&m_regs.stackFramePointer[-var->stackOffset] = 0;
-	}
+	// 仍按原顺序只清零正偏移的堆上对象/函数引用；参数和栈上值对象由原入口处理。
+	const asCArray<int> &offsets = m_currentFunction->scriptData->heapLocalOffsets;
+	for( asUINT n = 0; n < offsets.GetLength(); ++n )
+		*(asPWORD*)&m_regs.stackFramePointer[-offsets[n]] = 0;
 
 	// Initialize the stack pointer with the space needed for local variables
 	m_regs.stackPointer -= m_currentFunction->scriptData->variableSpace;
@@ -5949,10 +5934,37 @@ int asCContext::CallGeneric(asCScriptFunction *descr)
 		popSize += AS_PTR_SIZE;
 	}
 
-	asDWORD varArgCount = 0;
+	// Starsector：每次只构造实际签名所需的通用调用对象。两类入口共用初始化、
+	// 异常传递与返回槽处理；变参仍按运行时实参数调整栈。
+	const auto invoke = [&](asCGeneric &gen)
+	{
+		m_callingSystemFunction = descr;
+#ifdef AS_NO_EXCEPTIONS
+		if( descr->initializationCallback ) descr->initializationCallback(descr->initializationParameter);
+		func(&gen);
+#else
+		// This try/catch block is to catch potential exception that may
+		// be thrown by the registered function.
+		try
+		{
+			if( descr->initializationCallback ) descr->initializationCallback(descr->initializationParameter);
+			func(&gen);
+		}
+		catch (...)
+		{
+			// Convert the exception to a script exception so the VM can
+			// properly report the error to the application and then clean up
+			HandleAppException();
+		}
+#endif
+		m_callingSystemFunction = 0;
+
+		m_regs.valueRegister = gen.returnVal;
+		m_regs.objectRegister = gen.objectRegister;
+	};
 	if (descr->IsVariadic())
 	{
-		varArgCount = *args;
+		const asDWORD varArgCount = *args;
 
 		args += 1;
 		popSize += 1;
@@ -5966,43 +5978,23 @@ int asCContext::CallGeneric(asCScriptFunction *descr)
 
 		// Add the actual space used for the variadic args
 		popSize += sizeOfVariadicArg * (varArgCount - descr->parameterTypes.GetLength() + 1);
+
+		asCGenericVariadic gen(m_engine, descr, currentObject, args, varArgCount);
+		invoke(gen);
 	}
 
-	// TODO: variadic: Put them in different branch. Do we really need a separate object for variadics?
-	asCGeneric genOrdinary(m_engine, descr, currentObject, args);
-	asCGenericVariadic genVar(m_engine, descr, currentObject, args, varArgCount);
-
-	asCGeneric& gen = descr->IsVariadic() ? genVar : genOrdinary;
-
-	m_callingSystemFunction = descr;
-#ifdef AS_NO_EXCEPTIONS
-	if( descr->initializationCallback ) descr->initializationCallback(descr->initializationParameter);
-	func(&gen);
-#else
-	// This try/catch block is to catch potential exception that may
-	// be thrown by the registered function.
-	try
+	else
 	{
-		if( descr->initializationCallback ) descr->initializationCallback(descr->initializationParameter);
-		func(&gen);
+		asCGeneric gen(m_engine, descr, currentObject, args);
+		invoke(gen);
 	}
-	catch (...)
-	{
-		// Convert the exception to a script exception so the VM can
-		// properly report the error to the application and then clean up
-		HandleAppException();
-	}
-#endif
-	m_callingSystemFunction = 0;
-
-	m_regs.valueRegister = gen.returnVal;
-	m_regs.objectRegister = gen.objectRegister;
 	m_regs.objectType = descr->returnType.GetTypeInfo();
 	if( descr->returnType.IsObjectHandle() && !descr->returnType.IsReference() )
 	{
-		m_regs.objectRegister = m_engine->ResolveObjectReference(m_regs.objectRegister, m_regs.objectType);
+		void *returned = m_regs.objectRegister;
+		m_regs.objectRegister = m_engine->ResolveObjectReference(returned, m_regs.objectType);
 		// 直接写入返回槽的原生载体也须转交一个返回根。
-		if( m_regs.objectRegister != gen.objectRegister && !sysFunc->returnAutoHandle )
+		if( m_regs.objectRegister != returned && !sysFunc->returnAutoHandle )
 			m_engine->AddRefScriptObject(m_regs.objectRegister, m_regs.objectType);
 	}
 

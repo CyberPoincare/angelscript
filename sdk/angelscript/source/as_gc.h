@@ -44,6 +44,7 @@
 #include "as_array.h"
 #include "as_map.h"
 #include "as_thread.h"
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 
@@ -60,6 +61,8 @@ public:
 
 	int    GarbageCollect(asDWORD flags, asUINT iterations);
 	void   GetStatistics(asUINT *currentSize, asUINT *totalDestroyed, asUINT *totalDetected, asUINT *newObjects, asUINT *totalNewDestroyed) const;
+	// Java 桥的同一对象图由多个引擎共用，未增长的脚本调用按图累计后台扫描机会。
+	bool   DueForSharedIdleStep() { return (idleExecutions.fetch_add(1, std::memory_order_relaxed) & 31u) == 0; }
 	void   GCEnumCallback(void *reference);
 	void   SetObjectAlias(void *alias, void *object);
 	int    AddScriptObjectToGC(void *obj, asCObjectType *objType);
@@ -144,6 +147,7 @@ protected:
 	asUINT                             detectIdx;
 	asUINT                             numDetected;
 	asUINT                             numAdded;
+	std::atomic<asUINT>                idleExecutions{0};
 	asUINT                             seqAtSweepStart[3];
 	asSMapNode_t                      *gcMapCursor;
 	bool                               isProcessing;

@@ -2008,7 +2008,7 @@ void asCReader::ReadTypeDeclaration(asCTypeInfo *type, int phase, bool *isExtern
 							func->AddRefInternal();
 						}
 
-						ot->methods.PushLast(func->id);
+						ot->AppendMethod(func->id, func->name);
 						func->AddRefInternal();
 					}
 				}

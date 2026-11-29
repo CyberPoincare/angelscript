@@ -141,6 +141,10 @@ public:
 #endif
 	asCArray<asCObjectProperty*> properties;
 	asCArray<int>                methods;
+	// RefCastObject 使用声明时的顺序，只检索 opCast/opImplCast 对应的方法槽。
+	asCArray<asUINT>             refCastMethodSlots;
+	void AppendMethod(int id, const asCString &methodName);
+	void RemoveMethod(asUINT index);
 
 	// TODO: These are not used by template types. Should perhaps create a derived class to save memory on ordinary object types
 	asCArray<asCObjectType*>     interfaces;
