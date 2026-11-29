@@ -70,7 +70,7 @@ struct ScriptFunctionLookup
 	int id = 0;
 	asCScriptFunction *function = 0;
 };
-thread_local ScriptFunctionLookup scriptFunctionLookups[128];
+thread_local ScriptFunctionLookup scriptFunctionLookups[4096];
 // 类型槽与函数槽同属本引擎元数据。每个线程只借用已经命中的活类型，卸载时统一失效。
 struct TypeInfoLookup {
     const asCScriptEngine *engine = 0;
@@ -78,7 +78,83 @@ struct TypeInfoLookup {
     int baseId = 0;
     asCTypeInfo *type = 0;
 };
-thread_local TypeInfoLookup typeInfoLookups[128];
+thread_local TypeInfoLookup typeInfoLookups[1024];
+
+struct TypeDeclLookup {
+    const asCScriptEngine *engine = 0;
+    asQWORD epoch = 0;
+    asSNameSpace *ns = 0;
+    asUINT declLen = 0;
+    asITypeInfo *type = 0;
+    int typeId = -1;
+    char decl[96] = {};
+};
+thread_local TypeDeclLookup typeDeclLookups[512];
+
+inline asUINT HashTypeDecl(const asCScriptEngine *engine, asSNameSpace *ns, const char *decl, asUINT &outLen)
+{
+    asUINT hash = 2166136261u;
+    asUINT len = 0;
+    for( ; decl[len] != '\0'; ++len )
+    {
+        hash ^= static_cast<unsigned char>(decl[len]);
+        hash *= 16777619u;
+    }
+    outLen = len;
+    hash ^= static_cast<asUINT>(reinterpret_cast<asPWORD>(engine) >> 4);
+    hash ^= static_cast<asUINT>(reinterpret_cast<asPWORD>(ns) >> 3);
+    return hash;
+}
+
+void ScriptObjectFastAddRef(void *obj)
+{
+	static_cast<asCScriptObject*>(obj)->asCScriptObject::AddRef();
+}
+
+void ScriptObjectFastRelease(void *obj)
+{
+	static_cast<asCScriptObject*>(obj)->asCScriptObject::Release();
+}
+
+void ScriptFunctionFastAddRef(void *obj)
+{
+	static_cast<asCScriptFunction*>(obj)->asCScriptFunction::AddRef();
+}
+
+void ScriptFunctionFastRelease(void *obj)
+{
+	static_cast<asCScriptFunction*>(obj)->asCScriptFunction::Release();
+}
+
+int ScriptObjectFastGetRefCount(void *obj)
+{
+	return static_cast<asCScriptObject*>(obj)->asCScriptObject::GetRefCount();
+}
+
+void ScriptObjectFastSetFlag(void *obj)
+{
+	static_cast<asCScriptObject*>(obj)->asCScriptObject::SetFlag();
+}
+
+bool ScriptObjectFastGetFlag(void *obj)
+{
+	return static_cast<asCScriptObject*>(obj)->asCScriptObject::GetFlag();
+}
+
+int ScriptFunctionFastGetRefCount(void *obj)
+{
+	return static_cast<asCScriptFunction*>(obj)->asCScriptFunction::GetRefCount();
+}
+
+void ScriptFunctionFastSetFlag(void *obj)
+{
+	static_cast<asCScriptFunction*>(obj)->asCScriptFunction::SetFlag();
+}
+
+bool ScriptFunctionFastGetFlag(void *obj)
+{
+	return static_cast<asCScriptFunction*>(obj)->asCScriptFunction::GetFlag();
+}
 
 }
 
@@ -1695,7 +1771,7 @@ asCString asCScriptEngine::GetFunctionDeclaration(int funcId)
 // internal
 asCScriptFunction *asCScriptEngine::GetScriptFunction(int funcId) const
 {
-	ScriptFunctionLookup &cached = scriptFunctionLookups[asUINT(funcId) % 128];
+	ScriptFunctionLookup &cached = scriptFunctionLookups[((asUINT(funcId) * 2654435761U) >> 20U) & 4095U];
 	const asQWORD epoch = scriptFunctionLookupEpoch.load(std::memory_order_acquire);
 	if( cached.engine == this && cached.epoch == epoch && cached.id == funcId )
 		return cached.function;
@@ -1861,8 +1937,10 @@ int asCScriptEngine::RegisterInterface(const char *name)
 	// Use the default script class behaviours
 	st->beh.factory = 0;
 	st->beh.addref = scriptTypeBehaviours.beh.addref;
+	st->beh.fastAddRef = scriptTypeBehaviours.beh.fastAddRef;
 	scriptFunctions[st->beh.addref]->AddRefInternal();
 	st->beh.release = scriptTypeBehaviours.beh.release;
+	st->beh.fastRelease = scriptTypeBehaviours.beh.fastRelease;
 	scriptFunctions[st->beh.release]->AddRefInternal();
 	st->beh.copy = 0;
 
@@ -2696,6 +2774,15 @@ int asCScriptEngine::RegisterBehaviourToObjectType(asCObjectType *objectType, as
 			return ConfigError(asINVALID_DECLARATION, "RegisterObjectBehaviour", objectType->name.AddressOf(), decl);
 
 		func.id = beh->addref = AddBehaviourFunction(func, internal);
+		if( objectType == &scriptTypeBehaviours )
+			beh->fastAddRef = &ScriptObjectFastAddRef;
+		else if( objectType == &functionBehaviours )
+			beh->fastAddRef = &ScriptFunctionFastAddRef;
+#if !defined(AS_MAX_PORTABILITY)
+		else if( internal.callConv == ICC_THISCALL && !internal.auxiliary &&
+		         internal.compositeOffset == 0 && !internal.isCompositeIndirect && internal.baseOffset == 0 )
+			beh->fastAddRef = reinterpret_cast<void (*)(void*)>(internal.func);
+#endif
 	}
 	else if( behaviour == asBEHAVE_RELEASE )
 	{
@@ -2720,6 +2807,15 @@ int asCScriptEngine::RegisterBehaviourToObjectType(asCObjectType *objectType, as
 			return ConfigError(asINVALID_DECLARATION, "RegisterObjectBehaviour", objectType->name.AddressOf(), decl);
 
 		func.id = beh->release = AddBehaviourFunction(func, internal);
+		if( objectType == &scriptTypeBehaviours )
+			beh->fastRelease = &ScriptObjectFastRelease;
+		else if( objectType == &functionBehaviours )
+			beh->fastRelease = &ScriptFunctionFastRelease;
+#if !defined(AS_MAX_PORTABILITY)
+		else if( internal.callConv == ICC_THISCALL && !internal.auxiliary &&
+		         internal.compositeOffset == 0 && !internal.isCompositeIndirect && internal.baseOffset == 0 )
+			beh->fastRelease = reinterpret_cast<void (*)(void*)>(internal.func);
+#endif
 	}
 	else if( behaviour == asBEHAVE_TEMPLATE_CALLBACK )
 	{
@@ -2786,11 +2882,44 @@ int asCScriptEngine::RegisterBehaviourToObjectType(asCObjectType *objectType, as
 			return ConfigError(asINVALID_DECLARATION, "RegisterObjectBehaviour", objectType->name.AddressOf(), decl);
 
 		if( behaviour == asBEHAVE_GETREFCOUNT )
+		{
 			func.id = beh->gcGetRefCount = AddBehaviourFunction(func, internal);
+			if( objectType == &scriptTypeBehaviours )
+				beh->fastGcGetRefCount = &ScriptObjectFastGetRefCount;
+			else if( objectType == &functionBehaviours )
+				beh->fastGcGetRefCount = &ScriptFunctionFastGetRefCount;
+#if !defined(AS_MAX_PORTABILITY)
+			else if( internal.callConv == ICC_THISCALL && !internal.auxiliary &&
+			         internal.compositeOffset == 0 && !internal.isCompositeIndirect && internal.baseOffset == 0 )
+				beh->fastGcGetRefCount = reinterpret_cast<int (*)(void*)>(internal.func);
+#endif
+		}
 		else if( behaviour == asBEHAVE_SETGCFLAG )
+		{
 			func.id = beh->gcSetFlag = AddBehaviourFunction(func, internal);
+			if( objectType == &scriptTypeBehaviours )
+				beh->fastGcSetFlag = &ScriptObjectFastSetFlag;
+			else if( objectType == &functionBehaviours )
+				beh->fastGcSetFlag = &ScriptFunctionFastSetFlag;
+#if !defined(AS_MAX_PORTABILITY)
+			else if( internal.callConv == ICC_THISCALL && !internal.auxiliary &&
+			         internal.compositeOffset == 0 && !internal.isCompositeIndirect && internal.baseOffset == 0 )
+				beh->fastGcSetFlag = reinterpret_cast<void (*)(void*)>(internal.func);
+#endif
+		}
 		else if( behaviour == asBEHAVE_GETGCFLAG )
+		{
 			func.id = beh->gcGetFlag = AddBehaviourFunction(func, internal);
+			if( objectType == &scriptTypeBehaviours )
+				beh->fastGcGetFlag = &ScriptObjectFastGetFlag;
+			else if( objectType == &functionBehaviours )
+				beh->fastGcGetFlag = &ScriptFunctionFastGetFlag;
+#if !defined(AS_MAX_PORTABILITY)
+			else if( internal.callConv == ICC_THISCALL && !internal.auxiliary &&
+			         internal.compositeOffset == 0 && !internal.isCompositeIndirect && internal.baseOffset == 0 )
+				beh->fastGcGetFlag = reinterpret_cast<bool (*)(void*)>(internal.func);
+#endif
+		}
 		else if( behaviour == asBEHAVE_ENUMREFS )
 			func.id = beh->gcEnumReferences = AddBehaviourFunction(func, internal);
 		else if( behaviour == asBEHAVE_RELEASEREFS )
@@ -4164,14 +4293,19 @@ asCObjectType *asCScriptEngine::GetTemplateInstanceType(asCObjectType *templateT
 	// For the last behaviours no unique copy is generated. It is not expected that
 	// anyone will need to see the correct objectType for these to implement them
 	ot->beh.addref = templateType->beh.addref;
+	ot->beh.fastAddRef = templateType->beh.fastAddRef;
 	if( scriptFunctions[ot->beh.addref] ) scriptFunctions[ot->beh.addref]->AddRefInternal();
 	ot->beh.release = templateType->beh.release;
+	ot->beh.fastRelease = templateType->beh.fastRelease;
 	if( scriptFunctions[ot->beh.release] ) scriptFunctions[ot->beh.release]->AddRefInternal();
 	ot->beh.gcGetRefCount = templateType->beh.gcGetRefCount;
+	ot->beh.fastGcGetRefCount = templateType->beh.fastGcGetRefCount;
 	if( scriptFunctions[ot->beh.gcGetRefCount] ) scriptFunctions[ot->beh.gcGetRefCount]->AddRefInternal();
 	ot->beh.gcSetFlag = templateType->beh.gcSetFlag;
+	ot->beh.fastGcSetFlag = templateType->beh.fastGcSetFlag;
 	if( scriptFunctions[ot->beh.gcSetFlag] ) scriptFunctions[ot->beh.gcSetFlag]->AddRefInternal();
 	ot->beh.gcGetFlag = templateType->beh.gcGetFlag;
+	ot->beh.fastGcGetFlag = templateType->beh.fastGcGetFlag;
 	if( scriptFunctions[ot->beh.gcGetFlag] ) scriptFunctions[ot->beh.gcGetFlag]->AddRefInternal();
 	ot->beh.getWeakRefFlag = templateType->beh.getWeakRefFlag;
 	if( scriptFunctions[ot->beh.getWeakRefFlag] ) scriptFunctions[ot->beh.getWeakRefFlag]->AddRefInternal();
@@ -4638,7 +4772,19 @@ void asCScriptEngine::CallObjectMethod(void *obj, int func) const
 	}
 	asCScriptFunction *s = GetScriptFunction(func);
 	asASSERT( s != 0 );
-	CallObjectMethod(obj, s->sysFuncIntf, s);
+	asSSystemFunctionInterface *i = s->sysFuncIntf;
+#if defined(AS_ARM64) && !defined(AS_BIG_ENDIAN) && !defined(AS_MAX_PORTABILITY)
+	if( i->nativeSimpleCall == asSSystemFunctionInterface::NSC_VOID &&
+	    !i->auxiliary && i->compositeOffset == 0 && !i->isCompositeIndirect && (i->baseOffset >> 1) == 0 )
+	{
+		asFUNCTION_t fn = i->func;
+		if( i->callConv == ICC_VIRTUAL_THISCALL )
+			fn = (*(asFUNCTION_t**)obj)[FuncPtrToUInt(fn)/sizeof(void*)];
+		((void (*)(void*))fn)(obj);
+		return;
+	}
+#endif
+	CallObjectMethod(obj, i, s);
 }
 
 void asCScriptEngine::CallObjectMethod(void *obj, asSSystemFunctionInterface *i, asCScriptFunction *s) const
@@ -5521,18 +5667,35 @@ asCObjectType *asCScriptEngine::GetObjectTypeFromTypeId(int typeId) const
 void asCScriptEngine::RemoveFromTypeIdMap(asCTypeInfo *type)
 {
 	ACQUIREEXCLUSIVE(engineRWLock);
-	const asUINT sequence = asUINT(type->typeId & asTYPEID_MASK_SEQNBR);
-	if( sequence < typeInfoBySequence.GetLength() && typeInfoBySequence[sequence] == type )
+	if( type->typeId != -1 )
 	{
-		typeInfoBySequence[sequence] = 0;
-		scriptFunctionLookupEpoch.store(nextScriptFunctionLookupEpoch(), std::memory_order_release);
+		const asUINT sequence = asUINT(type->typeId & asTYPEID_MASK_SEQNBR);
+		if( sequence < typeInfoBySequence.GetLength() && typeInfoBySequence[sequence] == type )
+		{
+			typeInfoBySequence[sequence] = 0;
+		}
 	}
+	scriptFunctionLookupEpoch.store(nextScriptFunctionLookupEpoch(), std::memory_order_release);
 	RELEASEEXCLUSIVE(engineRWLock);
 }
 
 // interface
 asITypeInfo *asCScriptEngine::GetTypeInfoByDecl(const char *decl) const
 {
+	if( !decl ) return 0;
+	asUINT declLen = 0;
+	const asUINT bucket = HashTypeDecl(this, defaultNamespace, decl, declLen) & 511u;
+	const asQWORD epoch = scriptFunctionLookupEpoch.load(std::memory_order_acquire);
+	if( declLen > 0 && declLen < sizeof(typeDeclLookups[0].decl) )
+	{
+		TypeDeclLookup &cached = typeDeclLookups[bucket];
+		if( cached.engine == this && cached.epoch == epoch && cached.ns == defaultNamespace &&
+		    cached.type != 0 && cached.declLen == declLen && memcmp(cached.decl, decl, declLen) == 0 )
+		{
+			return cached.type;
+		}
+	}
+
 	const std::lock_guard<std::recursive_mutex> metadataLock(gcMetadataMutex);
 	asCDataType dt;
 	// This cast is ok, because we are not changing anything in the engine
@@ -5545,12 +5708,38 @@ asITypeInfo *asCScriptEngine::GetTypeInfoByDecl(const char *decl) const
 	if (r < 0)
 		return 0;
 
-	return dt.GetTypeInfo();
+	asITypeInfo *info = dt.GetTypeInfo();
+	if( info && declLen > 0 && declLen < sizeof(typeDeclLookups[0].decl) )
+	{
+		TypeDeclLookup &cached = typeDeclLookups[bucket];
+		cached.engine = this;
+		cached.epoch = scriptFunctionLookupEpoch.load(std::memory_order_acquire);
+		cached.ns = defaultNamespace;
+		cached.declLen = declLen;
+		cached.type = info;
+		cached.typeId = -1;
+		memcpy(cached.decl, decl, declLen + 1);
+	}
+	return info;
 }
 
 // interface
 int asCScriptEngine::GetTypeIdByDecl(const char *decl) const
 {
+	if( !decl ) return asINVALID_TYPE;
+	asUINT declLen = 0;
+	const asUINT bucket = HashTypeDecl(this, defaultNamespace, decl, declLen) & 511u;
+	const asQWORD epoch = scriptFunctionLookupEpoch.load(std::memory_order_acquire);
+	if( declLen > 0 && declLen < sizeof(typeDeclLookups[0].decl) )
+	{
+		TypeDeclLookup &cached = typeDeclLookups[bucket];
+		if( cached.engine == this && cached.epoch == epoch && cached.ns == defaultNamespace &&
+		    cached.typeId >= 0 && cached.declLen == declLen && memcmp(cached.decl, decl, declLen) == 0 )
+		{
+			return cached.typeId;
+		}
+	}
+
 	asCDataType dt;
 	// This cast is ok, because we are not changing anything in the engine
 	asCBuilder bld(const_cast<asCScriptEngine*>(this), 0);
@@ -5562,7 +5751,19 @@ int asCScriptEngine::GetTypeIdByDecl(const char *decl) const
 	if( r < 0 )
 		return asINVALID_TYPE;
 
-	return GetTypeIdFromDataType(dt);
+	const int id = GetTypeIdFromDataType(dt);
+	if( id >= 0 && declLen > 0 && declLen < sizeof(typeDeclLookups[0].decl) )
+	{
+		TypeDeclLookup &cached = typeDeclLookups[bucket];
+		cached.engine = this;
+		cached.epoch = scriptFunctionLookupEpoch.load(std::memory_order_acquire);
+		cached.ns = defaultNamespace;
+		cached.declLen = declLen;
+		cached.type = dt.GetTypeInfo();
+		cached.typeId = id;
+		memcpy(cached.decl, decl, declLen + 1);
+	}
+	return id;
 }
 
 // interface
@@ -5580,6 +5781,11 @@ const char *asCScriptEngine::GetTypeDeclaration(int typeId, bool includeNamespac
 // interface
 int asCScriptEngine::GetSizeOfPrimitiveType(int typeId) const
 {
+	if( typeId >= 0 && typeId <= asTYPEID_DOUBLE )
+	{
+		static const int kSizes[12] = {0, 1, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8};
+		return kSizes[typeId];
+	}
 	asCDataType dt = GetDataTypeFromTypeId(typeId);
 	if( !dt.IsPrimitive() ) return 0;
 
@@ -6110,7 +6316,10 @@ void asCScriptEngine::AddRefScriptObject(void *obj, const asITypeInfo *type)
 	const asCTypeInfo *ti = reinterpret_cast<const asCTypeInfo*>(type);
 	if (ti->flags & asOBJ_FUNCDEF)
 	{
-		CallObjectMethod(obj, functionBehaviours.beh.addref);
+		if (functionBehaviours.beh.fastAddRef)
+			functionBehaviours.beh.fastAddRef(obj);
+		else
+			CallObjectMethod(obj, functionBehaviours.beh.addref);
 	}
 	else
 	{
@@ -6118,7 +6327,10 @@ void asCScriptEngine::AddRefScriptObject(void *obj, const asITypeInfo *type)
 		if (objType && objType->beh.addref)
 		{
 			// Call the addref behaviour
-			CallObjectMethod(obj, objType->beh.addref);
+			if (objType->beh.fastAddRef)
+				objType->beh.fastAddRef(obj);
+			else
+				CallObjectMethod(obj, objType->beh.addref);
 		}
 	}
 }
@@ -6133,7 +6345,10 @@ void asCScriptEngine::ReleaseScriptObject(void *obj, const asITypeInfo *type)
 	const asCTypeInfo *ti = reinterpret_cast<const asCTypeInfo*>(type);
 	if (ti->flags & asOBJ_FUNCDEF)
 	{
-		CallObjectMethod(obj, functionBehaviours.beh.release);
+		if (functionBehaviours.beh.fastRelease)
+			functionBehaviours.beh.fastRelease(obj);
+		else
+			CallObjectMethod(obj, functionBehaviours.beh.release);
 	}
 	else
 	{
@@ -6144,7 +6359,10 @@ void asCScriptEngine::ReleaseScriptObject(void *obj, const asITypeInfo *type)
 			if (objType->beh.release)
 			{
 				// Call the release behaviour
-				CallObjectMethod(obj, objType->beh.release);
+				if (objType->beh.fastRelease)
+					objType->beh.fastRelease(obj);
+				else
+					CallObjectMethod(obj, objType->beh.release);
 			}
 		}
 		else if( objType )
@@ -6896,7 +7114,7 @@ asITypeInfo *asCScriptEngine::GetTypeInfoById(int typeId) const
 	if( typeId <= asTYPEID_DOUBLE ) return 0;
 	const int baseId = typeId & (asTYPEID_MASK_OBJECT | asTYPEID_MASK_SEQNBR);
 	const asUINT sequence = asUINT(baseId & asTYPEID_MASK_SEQNBR);
-	TypeInfoLookup &cached = typeInfoLookups[sequence % 128];
+	TypeInfoLookup &cached = typeInfoLookups[sequence & 1023U];
 	const asQWORD epoch = scriptFunctionLookupEpoch.load(std::memory_order_acquire);
 	if( cached.engine == this && cached.epoch == epoch && cached.baseId == baseId )
 		return cached.type;

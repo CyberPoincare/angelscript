@@ -49,6 +49,7 @@ public:
 	// Memory management
 	void AddRef() const;
 	void Release() const;
+	bool TryReleaseFast() const;
 
 	// Type information
 	asITypeInfo *GetArrayObjectType() const;
@@ -70,6 +71,8 @@ public:
 	// Get a pointer to an element. Returns 0 if out of bounds
 	void       *At(asUINT index);
 	const void *At(asUINT index) const;
+	void       *AtInContext(asUINT index, asIScriptContext *ctx);
+	bool        TryAtFast(asUINT index, void *&outPtr) const;
 
 	// Set value of an element. 
 	// The value arg should be a pointer to the value that will be copied to the element.
@@ -154,17 +157,17 @@ private:
 	struct customLess;
 };
 
-// 与 SDK as_atomic.cpp 的 macOS 分支相同；实际计数和内存顺序不变。
+// 与 SDK as_atomic.cpp 的 macOS 分支相同；增引用使用 relaxed，减引用使用 acq_rel。
 inline int scriptArrayAtomicInc(int& value) {
 #if !defined(AS_NO_THREADS) && !defined(AS_NO_ATOMIC) && (defined(__APPLE__))
- return std::atomic_fetch_add((std::atomic<int>*)&value,1)+1;
+ return reinterpret_cast<std::atomic<int>*>(&value)->fetch_add(1, std::memory_order_relaxed) + 1;
 #else
  return asAtomicInc(value);
 #endif
 }
 inline int scriptArrayAtomicDec(int& value) {
 #if !defined(AS_NO_THREADS) && !defined(AS_NO_ATOMIC) && (defined(__APPLE__))
- return std::atomic_fetch_sub((std::atomic<int>*)&value,1)-1;
+ return reinterpret_cast<std::atomic<int>*>(&value)->fetch_sub(1, std::memory_order_acq_rel) - 1;
 #else
  return asAtomicDec(value);
 #endif
@@ -196,6 +199,36 @@ inline void *CScriptArray::At(asUINT index)
 	return const_cast<void*>(const_cast<const CScriptArray *>(this)->At(index));
 }
 
+inline void *CScriptArray::AtInContext(asUINT index, asIScriptContext *ctx)
+{
+	if( buffer == 0 || index >= buffer->numElements )
+	{
+		if( ctx )
+			ctx->SetException("Index out of bounds");
+		return 0;
+	}
+	if( (subTypeId & asTYPEID_MASK_OBJECT) && !(subTypeId & asTYPEID_OBJHANDLE) )
+		return *(void**)(buffer->data + elementSize*index);
+	else
+		return buffer->data + elementSize*index;
+}
+
+inline bool CScriptArray::TryAtFast(asUINT index, void *&outPtr) const
+{
+#if defined(__GNUC__) || defined(__clang__)
+	if( __builtin_expect(buffer == 0 || index >= buffer->numElements, 0) )
+		return false;
+#else
+	if( buffer == 0 || index >= buffer->numElements )
+		return false;
+#endif
+	if( (subTypeId & asTYPEID_MASK_OBJECT) && !(subTypeId & asTYPEID_OBJHANDLE) )
+		outPtr = *(void**)(buffer->data + elementSize*index);
+	else
+		outPtr = buffer->data + elementSize*index;
+	return true;
+}
+
 inline void CScriptArray::AddRef() const
 {
 	// Clear the GC flag then increase the counter
@@ -213,6 +246,23 @@ inline void CScriptArray::Release() const
 		// exists and the object should be destroyed
 		DestroyOnLastRelease();
 	}
+}
+
+inline bool CScriptArray::TryReleaseFast() const
+{
+#if !defined(AS_NO_THREADS) && !defined(AS_NO_ATOMIC) && (defined(__APPLE__))
+	auto *a = reinterpret_cast<std::atomic<int>*>(&refCount);
+	int cur = a->load(std::memory_order_relaxed);
+	while( cur > 1 )
+	{
+		gcFlag = false;
+		if( a->compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel, std::memory_order_relaxed) )
+			return true;
+	}
+	return false;
+#else
+	return false;
+#endif
 }
 
 void RegisterScriptArray(asIScriptEngine *engine, bool defaultArray);

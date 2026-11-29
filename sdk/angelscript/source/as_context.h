@@ -165,6 +165,7 @@ public:
 	void DetachEngine();
 
 	void ExecuteNext();
+	void ExecuteNextInterpreted();
 	void CleanStack(bool catchException = false);
 	bool CleanStackFrame(bool catchException = false);
 	void CleanArgsOnStack();
@@ -257,6 +258,8 @@ const int RESERVE_STACK = 2 * AS_PTR_SIZE;
 
 // For each script function call we push 9 PTRs on the call stack
 const int CALLSTACK_FRAME_SIZE = 9;
+
+bool asExecuteInlineNativeCallee(asCContext *ctx, asUINT callerCallStackLen, asDWORD *expectedReturnPc);
 
 // TODO: Move these to as_utils.h
 int     as_powi(int base, int exponent, bool& isOverflow);

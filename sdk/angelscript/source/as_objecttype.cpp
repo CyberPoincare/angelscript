@@ -140,9 +140,8 @@ void asCObjectType::DestroyInternal()
 
 	CleanUserData();
 
-	// Remove the type from the engine
-	if( typeId != -1 )
-		engine->RemoveFromTypeIdMap(this);
+	// Remove the type from the engine and invalidate thread-local type declaration caches
+	engine->RemoveFromTypeIdMap(this);
 
 	// Clear the engine pointer to mark the object type as invalid
 	engine = 0;
@@ -697,10 +696,12 @@ void asCObjectType::ReleaseAllFunctions()
 	if( beh.addref )
 		engine->scriptFunctions[beh.addref]->ReleaseInternal();
 	beh.addref = 0;
+	beh.fastAddRef = 0;
 
 	if( beh.release )
 		engine->scriptFunctions[beh.release]->ReleaseInternal();
 	beh.release = 0;
+	beh.fastRelease = 0;
 
 	if( beh.gcEnumReferences )
 		engine->scriptFunctions[beh.gcEnumReferences]->ReleaseInternal();
@@ -709,10 +710,12 @@ void asCObjectType::ReleaseAllFunctions()
 	if( beh.gcGetFlag )
 		engine->scriptFunctions[beh.gcGetFlag]->ReleaseInternal();
 	beh.gcGetFlag = 0;
+	beh.fastGcGetFlag = 0;
 
 	if( beh.gcGetRefCount )
 		engine->scriptFunctions[beh.gcGetRefCount]->ReleaseInternal();
 	beh.gcGetRefCount = 0;
+	beh.fastGcGetRefCount = 0;
 
 	if( beh.gcReleaseAllReferences )
 		engine->scriptFunctions[beh.gcReleaseAllReferences]->ReleaseInternal();
@@ -721,6 +724,7 @@ void asCObjectType::ReleaseAllFunctions()
 	if( beh.gcSetFlag )
 		engine->scriptFunctions[beh.gcSetFlag]->ReleaseInternal();
 	beh.gcSetFlag = 0;
+	beh.fastGcSetFlag = 0;
 
 	if ( beh.getWeakRefFlag )
 		engine->scriptFunctions[beh.getWeakRefFlag]->ReleaseInternal();

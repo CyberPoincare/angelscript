@@ -731,7 +731,8 @@ int asCContext::Prepare(asIScriptFunction *func)
 	CleanReturnObject();
 
 	// Make sure the engine is prepared. It may be that additional interface has been registered after the context was created
-	m_engine->PrepareEngine();
+	if( !m_engine->isPrepared )
+		m_engine->PrepareEngine();
 
 	// Check if there has been a previous function prepared
 	if (m_initialFunction)
@@ -795,8 +796,12 @@ int asCContext::Prepare(asIScriptFunction *func)
 			stackSize += m_currentFunction->scriptData->stackNeeded;
 
 		// Make sure there is enough space on the stack for the arguments and return value
-		if( !ReserveStackSpace(stackSize) )
-			return asOUT_OF_MEMORY;
+		if( m_stackBlocks.GetLength() == 0 ||
+		    m_regs.stackPointer - (stackSize + RESERVE_STACK) < m_stackBlocks[m_stackIndex] )
+		{
+			if( !ReserveStackSpace(stackSize) )
+				return asOUT_OF_MEMORY;
+		}
 
 		// Set up the call stack too
 		if (m_callStack.GetCapacity() < m_engine->ep.initCallStackSize)
@@ -841,6 +846,9 @@ int asCContext::Prepare(asIScriptFunction *func)
 // internal
 void asCContext::ClearException()
 {
+	if( m_exceptionFunction == 0 && m_exceptionLine == -1 && m_exceptionColumn == -1 &&
+	    m_exceptionSectionIdx == 0 && m_exceptionString.GetLength() == 0 )
+		return;
 	m_exceptionString = "";
 	m_exceptionFunction = 0;
 	m_exceptionLine = -1;
@@ -1406,7 +1414,12 @@ int asCContext::SetArgObject(asUINT arg, void *obj)
 			{
 				asSTypeBehaviour *beh = &CastToObjectType(dt->GetTypeInfo())->beh;
 				if (obj && beh->addref)
-					m_engine->CallObjectMethod(obj, beh->addref);
+				{
+					if (beh->fastAddRef)
+						beh->fastAddRef(obj);
+					else
+						m_engine->CallObjectMethod(obj, beh->addref);
+				}
 			}
 		}
 		else
@@ -1536,6 +1549,8 @@ int asCContext::Suspend()
 	return 0;
 }
 
+static bool TryNativeInstructionBody(asCContext* context, asDWORD* pc, asDWORD* sp, asDWORD* fp);
+
 // interface
 int asCContext::Execute()
 {
@@ -1566,7 +1581,12 @@ int asCContext::Execute()
 
 	while (m_status == asEXECUTION_ACTIVE)
 	{
-		ExecuteNext();
+		// Starsector：已绑定预构建机器码时直接从循环分派，免去每次进入巨型解释器帧的寄存器保存。
+		if( !(m_currentFunction->scriptData->nativeMachineFunction &&
+		      TryNativeInstructionBody(this, m_regs.programPointer, m_regs.stackPointer, m_regs.stackFramePointer)) )
+		{
+			ExecuteNextInterpreted();
+		}
 
 		// If an exception was raised that will be caught, then unwind the stack
 		// and move the program pointer to the catch block before proceeding
@@ -2117,6 +2137,51 @@ void asCContext::CallScriptFunction(asCScriptFunction *func)
 {
 	asASSERT( func->scriptData );
 
+	// 快路径：当前调用栈容量与数据栈块均充足时直接内联完成帧压栈与局部变量初始化，避免双重子调用开销。
+	const asUINT oldLength = m_callStack.GetLength();
+	auto * const sData = func->scriptData;
+	const asUINT needSize = sData->stackNeeded;
+	if( oldLength < m_callStack.GetCapacity() &&
+	    m_stackBlocks.GetLength() > 0 &&
+	    m_regs.stackPointer - (needSize + RESERVE_STACK) >= m_stackBlocks[m_stackIndex] )
+	{
+		m_callStack.SetLengthNoAllocate(oldLength + CALLSTACK_FRAME_SIZE);
+		asPWORD s0 = (asPWORD)m_regs.stackFramePointer;
+		asPWORD s1 = (asPWORD)m_currentFunction;
+		asPWORD s2 = (asPWORD)m_regs.programPointer;
+		asPWORD s3 = (asPWORD)m_regs.stackPointer;
+		asPWORD s4 = m_stackIndex;
+		asPWORD *tmp = m_callStack.AddressOf() + oldLength;
+		tmp[0] = s0;
+		tmp[1] = s1;
+		tmp[2] = s2;
+		tmp[3] = s3;
+		tmp[4] = s4;
+
+		m_currentFunction = func;
+		m_regs.programPointer = sData->byteCode.AddressOf();
+		asDWORD *fp = (asDWORD*)s3;
+		m_regs.stackFramePointer = fp;
+
+		const asCArray<int> &offsets = sData->heapLocalOffsets;
+		const asUINT offsetLen = offsets.GetLength();
+		if( offsetLen )
+		{
+			const int *offsetPtr = offsets.AddressOf();
+			for( asUINT n = 0; n < offsetLen; ++n )
+				*(asPWORD*)&fp[-offsetPtr[n]] = 0;
+		}
+		m_regs.stackPointer = fp - sData->variableSpace;
+		if( m_regs.doProcessSuspend )
+		{
+			if( m_lineCallback )
+				CallLineCallback();
+			if( m_doSuspend )
+				m_status = asEXECUTION_SUSPENDED;
+		}
+		return;
+	}
+
 	// Push the framepointer, function id and programCounter on the stack
 	if (PushCallState() < 0)
 		return;
@@ -2253,19 +2318,56 @@ static bool TryNativeInstructionBody(asCContext* context, asDWORD* pc, asDWORD* 
     auto* function = context->m_currentFunction;
     auto* data = function ? function->scriptData : 0;
     if( !data || data->nativeEntries.GetLength() == 0 || !data->nativeMachineFunction ||
-        data->nativeByteCodeExposed.load(std::memory_order_acquire) )
+        IsNativeByteCodeExposed(data) )
         return false;
     const auto offset = pc - data->byteCode.AddressOf();
     if( offset < 0 || asUINT(offset) >= data->nativeEntries.GetLength() || !data->nativeEntries[asUINT(offset)] )
         return false;
-    context->m_regs.programPointer = pc;
-    context->m_regs.stackPointer = sp;
-    context->m_regs.stackFramePointer = fp;
-    data->nativeMachineFunction(&context->m_regs, asPWORD(offset));
-    return true;
+	context->m_regs.programPointer = pc;
+	context->m_regs.stackPointer = sp;
+	context->m_regs.stackFramePointer = fp;
+	data->nativeMachineFunction(&context->m_regs, asPWORD(offset));
+	return true;
+}
+
+bool asExecuteInlineNativeCallee(asCContext *ctx, asUINT callerCallStackLen, asDWORD *expectedReturnPc)
+{
+	if( ctx->m_status != asEXECUTION_ACTIVE ||
+	    ctx->m_callStack.GetLength() != callerCallStackLen + CALLSTACK_FRAME_SIZE ||
+	    callerCallStackLen > 48 * CALLSTACK_FRAME_SIZE )
+		return false;
+
+	while( ctx->m_status == asEXECUTION_ACTIVE && ctx->m_callStack.GetLength() > callerCallStackLen )
+	{
+		auto *fn = ctx->m_currentFunction;
+		auto *fnData = fn ? fn->scriptData : 0;
+		if( !fnData || !fnData->nativeMachineFunction || fnData->nativeEntries.GetLength() == 0 ||
+		    IsNativeByteCodeExposed(fnData) )
+			return false;
+		const auto offset = ctx->m_regs.programPointer - fnData->byteCode.AddressOf();
+		if( offset < 0 || asUINT(offset) >= fnData->nativeEntries.GetLength() || !fnData->nativeEntries[asUINT(offset)] )
+			return false;
+		fnData->nativeMachineFunction(&ctx->m_regs, asPWORD(offset));
+	}
+
+	if( ctx->m_status != asEXECUTION_ACTIVE ||
+	    ctx->m_callStack.GetLength() != callerCallStackLen ||
+	    ctx->m_regs.programPointer != expectedReturnPc )
+		return false;
+
+	auto *callerData = ctx->m_currentFunction ? ctx->m_currentFunction->scriptData : 0;
+	return callerData != 0 && !IsNativeByteCodeExposed(callerData);
 }
 
 void asCContext::ExecuteNext()
+{
+	if( m_currentFunction->scriptData->nativeMachineFunction &&
+	    TryNativeInstructionBody(this, m_regs.programPointer, m_regs.stackPointer, m_regs.stackFramePointer) )
+		return;
+	ExecuteNextInterpreted();
+}
+
+void asCContext::ExecuteNextInterpreted()
 {
     if(m_currentFunction->scriptData->nativeMachineFunction && TryNativeInstructionBody(this,m_regs.programPointer,m_regs.stackPointer,m_regs.stackFramePointer))return;
 #if defined(_MSC_VER) && defined(__clang__)
@@ -2416,17 +2518,14 @@ static const void *const dispatch_table[256] = {
 
 	// Do a boolean not operation, modifying the value of the variable
 	INSTRUCTION(asBC_NOT):
-#if AS_SIZEOF_BOOL == 1
+#if AS_SIZEOF_BOOL == 1 && !defined(AS_BIG_ENDIAN)
+		*(asDWORD*)(l_fp - asBC_SWORDARG0(l_bc)) = ((*(asDWORD*)(l_fp - asBC_SWORDARG0(l_bc)) & 0xffU) == 0 ? VALUE_OF_BOOLEAN_TRUE : 0);
+#elif AS_SIZEOF_BOOL == 1
 		{
-			// Set the value to true if it is equal to 0
-
-			// We need to use volatile here to tell the compiler it cannot
-			// change the order of read and write operations on the pointer.
-
 			volatile asBYTE *ptr = (asBYTE*)(l_fp - asBC_SWORDARG0(l_bc));
 			asBYTE val = (ptr[0] == 0) ? VALUE_OF_BOOLEAN_TRUE : 0;
-			ptr[0] = val; // The result is stored in the lower byte
-			ptr[1] = 0;   // Make sure the rest of the DWORD is 0
+			ptr[0] = val;
+			ptr[1] = 0;
 			ptr[2] = 0;
 			ptr[3] = 0;
 		}
@@ -2569,18 +2668,15 @@ static const void *const dispatch_table[256] = {
 
 	// If the value in the register is 0, then set the register to 1, else to 0
 	INSTRUCTION(asBC_TZ):
-#if AS_SIZEOF_BOOL == 1
+#if AS_SIZEOF_BOOL == 1 && !defined(AS_BIG_ENDIAN)
+		m_regs.valueRegister = (*(int*)&m_regs.valueRegister == 0 ? asQWORD(VALUE_OF_BOOLEAN_TRUE) : 0);
+#elif AS_SIZEOF_BOOL == 1
 		{
-			// Set the value to true if it is equal to 0
-
-			// We need to use volatile here to tell the compiler it cannot
-			// change the order of read and write operations on valueRegister.
-
 			volatile int    *regPtr  = (int*)&m_regs.valueRegister;
 			volatile asBYTE *regBptr = (asBYTE*)&m_regs.valueRegister;
 			asBYTE val = (regPtr[0] == 0) ? VALUE_OF_BOOLEAN_TRUE : 0;
-			regBptr[0] = val; // The result is stored in the lower byte
-			regBptr[1] = 0;   // Make sure the rest of the register is 0
+			regBptr[0] = val;
+			regBptr[1] = 0;
 			regBptr[2] = 0;
 			regBptr[3] = 0;
 			regBptr[4] = 0;
@@ -2596,18 +2692,15 @@ static const void *const dispatch_table[256] = {
 
 	// If the value in the register is not 0, then set the register to 1, else to 0
 	INSTRUCTION(asBC_TNZ):
-#if AS_SIZEOF_BOOL == 1
+#if AS_SIZEOF_BOOL == 1 && !defined(AS_BIG_ENDIAN)
+		m_regs.valueRegister = (*(int*)&m_regs.valueRegister == 0 ? 0 : asQWORD(VALUE_OF_BOOLEAN_TRUE));
+#elif AS_SIZEOF_BOOL == 1
 		{
-			// Set the value to true if it is not equal to 0
-
-			// We need to use volatile here to tell the compiler it cannot
-			// change the order of read and write operations on valueRegister.
-
 			volatile int    *regPtr  = (int*)&m_regs.valueRegister;
 			volatile asBYTE *regBptr = (asBYTE*)&m_regs.valueRegister;
 			asBYTE val = (regPtr[0] == 0) ? 0 : VALUE_OF_BOOLEAN_TRUE;
-			regBptr[0] = val; // The result is stored in the lower byte
-			regBptr[1] = 0;   // Make sure the rest of the register is 0
+			regBptr[0] = val;
+			regBptr[1] = 0;
 			regBptr[2] = 0;
 			regBptr[3] = 0;
 			regBptr[4] = 0;
@@ -2623,18 +2716,15 @@ static const void *const dispatch_table[256] = {
 
 	// If the value in the register is negative, then set the register to 1, else to 0
 	INSTRUCTION(asBC_TS):
-#if AS_SIZEOF_BOOL == 1
+#if AS_SIZEOF_BOOL == 1 && !defined(AS_BIG_ENDIAN)
+		m_regs.valueRegister = (*(int*)&m_regs.valueRegister < 0 ? asQWORD(VALUE_OF_BOOLEAN_TRUE) : 0);
+#elif AS_SIZEOF_BOOL == 1
 		{
-			// Set the value to true if it is less than 0
-
-			// We need to use volatile here to tell the compiler it cannot
-			// change the order of read and write operations on valueRegister.
-
 			volatile int    *regPtr  = (int*)&m_regs.valueRegister;
 			volatile asBYTE *regBptr = (asBYTE*)&m_regs.valueRegister;
 			asBYTE val = (regPtr[0] < 0) ? VALUE_OF_BOOLEAN_TRUE : 0;
-			regBptr[0] = val; // The result is stored in the lower byte
-			regBptr[1] = 0;   // Make sure the rest of the register is 0
+			regBptr[0] = val;
+			regBptr[1] = 0;
 			regBptr[2] = 0;
 			regBptr[3] = 0;
 			regBptr[4] = 0;
@@ -2650,18 +2740,15 @@ static const void *const dispatch_table[256] = {
 
 	// If the value in the register is not negative, then set the register to 1, else to 0
 	INSTRUCTION(asBC_TNS):
-#if AS_SIZEOF_BOOL == 1
+#if AS_SIZEOF_BOOL == 1 && !defined(AS_BIG_ENDIAN)
+		m_regs.valueRegister = (*(int*)&m_regs.valueRegister >= 0 ? asQWORD(VALUE_OF_BOOLEAN_TRUE) : 0);
+#elif AS_SIZEOF_BOOL == 1
 		{
-			// Set the value to true if it is not less than 0
-
-			// We need to use volatile here to tell the compiler it cannot
-			// change the order of read and write operations on valueRegister.
-
 			volatile int    *regPtr  = (int*)&m_regs.valueRegister;
 			volatile asBYTE *regBptr = (asBYTE*)&m_regs.valueRegister;
 			asBYTE val = (regPtr[0] >= 0) ? VALUE_OF_BOOLEAN_TRUE : 0;
-			regBptr[0] = val; // The result is stored in the lower byte
-			regBptr[1] = 0;   // Make sure the rest of the register is 0
+			regBptr[0] = val;
+			regBptr[1] = 0;
 			regBptr[2] = 0;
 			regBptr[3] = 0;
 			regBptr[4] = 0;
@@ -2677,18 +2764,15 @@ static const void *const dispatch_table[256] = {
 
 	// If the value in the register is greater than 0, then set the register to 1, else to 0
 	INSTRUCTION(asBC_TP):
-#if AS_SIZEOF_BOOL == 1
+#if AS_SIZEOF_BOOL == 1 && !defined(AS_BIG_ENDIAN)
+		m_regs.valueRegister = (*(int*)&m_regs.valueRegister > 0 ? asQWORD(VALUE_OF_BOOLEAN_TRUE) : 0);
+#elif AS_SIZEOF_BOOL == 1
 		{
-			// Set the value to true if it is greater than 0
-
-			// We need to use volatile here to tell the compiler it cannot
-			// change the order of read and write operations on valueRegister.
-
 			volatile int    *regPtr  = (int*)&m_regs.valueRegister;
 			volatile asBYTE *regBptr = (asBYTE*)&m_regs.valueRegister;
 			asBYTE val = (regPtr[0] > 0) ? VALUE_OF_BOOLEAN_TRUE : 0;
-			regBptr[0] = val; // The result is stored in the lower byte
-			regBptr[1] = 0;   // Make sure the rest of the register is 0
+			regBptr[0] = val;
+			regBptr[1] = 0;
 			regBptr[2] = 0;
 			regBptr[3] = 0;
 			regBptr[4] = 0;
@@ -2704,18 +2788,15 @@ static const void *const dispatch_table[256] = {
 
 	// If the value in the register is not greater than 0, then set the register to 1, else to 0
 	INSTRUCTION(asBC_TNP):
-#if AS_SIZEOF_BOOL == 1
+#if AS_SIZEOF_BOOL == 1 && !defined(AS_BIG_ENDIAN)
+		m_regs.valueRegister = (*(int*)&m_regs.valueRegister <= 0 ? asQWORD(VALUE_OF_BOOLEAN_TRUE) : 0);
+#elif AS_SIZEOF_BOOL == 1
 		{
-			// Set the value to true if it is not greater than 0
-
-			// We need to use volatile here to tell the compiler it cannot
-			// change the order of read and write operations on valueRegister.
-
 			volatile int    *regPtr  = (int*)&m_regs.valueRegister;
 			volatile asBYTE *regBptr = (asBYTE*)&m_regs.valueRegister;
 			asBYTE val = (regPtr[0] <= 0) ? VALUE_OF_BOOLEAN_TRUE : 0;
-			regBptr[0] = val; // The result is stored in the lower byte
-			regBptr[1] = 0;   // Make sure the rest of the register is 0
+			regBptr[0] = val;
+			regBptr[1] = 0;
 			regBptr[2] = 0;
 			regBptr[3] = 0;
 			regBptr[4] = 0;
@@ -3316,6 +3397,7 @@ static const void *const dispatch_table[256] = {
 						return;
 					}
 				}
+				if(m_status==asEXECUTION_ACTIVE && m_currentFunction->scriptData->nativeMachineFunction && TryNativeInstructionBody(this,l_bc,l_sp,l_fp))return;
 			}
 		}
 		NEXT_INSTRUCTION();
@@ -3339,7 +3421,12 @@ static const void *const dispatch_table[256] = {
 				{
 					asASSERT( (objType->flags & asOBJ_NOCOUNT) || beh->release );
 					if( beh->release )
-						m_engine->CallObjectMethod((void*)(asPWORD)*a, beh->release);
+					{
+						if( beh->fastRelease )
+							beh->fastRelease((void*)(asPWORD)*a);
+						else
+							m_engine->CallObjectMethod((void*)(asPWORD)*a, beh->release);
+					}
 				}
 				else
 				{
@@ -3413,10 +3500,20 @@ static const void *const dispatch_table[256] = {
 			{
 				// Release previous object held by destination pointer
 				if( *d != 0 && beh->release )
-					m_engine->CallObjectMethod(*d, beh->release);
+				{
+					if( beh->fastRelease )
+						beh->fastRelease(*d);
+					else
+						m_engine->CallObjectMethod(*d, beh->release);
+				}
 				// Increase ref counter of wanted object
 				if( s != 0 && beh->addref )
-					m_engine->CallObjectMethod(s, beh->addref);
+				{
+					if( beh->fastAddRef )
+						beh->fastAddRef(s);
+					else
+						m_engine->CallObjectMethod(s, beh->addref);
+				}
 			}
 
 			// Set the new object in the destination
@@ -3587,24 +3684,30 @@ static const void *const dispatch_table[256] = {
 		NEXT_INSTRUCTION();
 
 	INSTRUCTION(asBC_RDR1):
+#if !defined(AS_BIG_ENDIAN)
+		*(asDWORD*)(l_fp - asBC_SWORDARG0(l_bc)) = asDWORD(**(asBYTE**)&m_regs.valueRegister);
+#else
 		{
-			// The pointer in the register points to a byte, and *(l_fp - offset) will also point to a byte
 			asBYTE *bPtr = (asBYTE*)(l_fp - asBC_SWORDARG0(l_bc));
-			bPtr[0] = **(asBYTE**)&m_regs.valueRegister; // read the byte
-			bPtr[1] = 0;                      // 0 the rest of the DWORD
+			bPtr[0] = **(asBYTE**)&m_regs.valueRegister;
+			bPtr[1] = 0;
 			bPtr[2] = 0;
 			bPtr[3] = 0;
 		}
+#endif
 		l_bc++;
 		NEXT_INSTRUCTION();
 
 	INSTRUCTION(asBC_RDR2):
+#if !defined(AS_BIG_ENDIAN)
+		*(asDWORD*)(l_fp - asBC_SWORDARG0(l_bc)) = asDWORD(**(asWORD**)&m_regs.valueRegister);
+#else
 		{
-			// The pointer in the register points to a word, and *(l_fp - offset) will also point to a word
 			asWORD *wPtr = (asWORD*)(l_fp - asBC_SWORDARG0(l_bc));
-			wPtr[0] = **(asWORD**)&m_regs.valueRegister; // read the word
-			wPtr[1] = 0;                      // 0 the rest of the DWORD
+			wPtr[0] = **(asWORD**)&m_regs.valueRegister;
+			wPtr[1] = 0;
 		}
+#endif
 		l_bc++;
 		NEXT_INSTRUCTION();
 
@@ -3966,7 +4069,7 @@ static const void *const dispatch_table[256] = {
 			m_regs.stackPointer      = l_sp;
 			m_regs.stackFramePointer = l_fp;
 
-			CallInterfaceMethod(m_engine->GetScriptFunction(i));
+			CallInterfaceMethod(m_engine->scriptFunctions[i]);
 
 			// Extract the values from the context again
 			l_bc = m_regs.programPointer;
@@ -3981,32 +4084,32 @@ static const void *const dispatch_table[256] = {
 		NEXT_INSTRUCTION();
 
 	INSTRUCTION(asBC_iTOb):
+#if !defined(AS_BIG_ENDIAN)
+		*(l_fp - asBC_SWORDARG0(l_bc)) &= 0xffU;
+#else
 		{
-			// *(l_fp - offset) points to an int, and will point to a byte afterwards
-
-			// We need to use volatile here to tell the compiler not to rearrange
-			// read and write operations during optimizations.
 			volatile asDWORD val  = *(l_fp - asBC_SWORDARG0(l_bc));
 			volatile asBYTE *bPtr = (asBYTE*)(l_fp - asBC_SWORDARG0(l_bc));
-			bPtr[0] = (asBYTE)val; // write the byte
-			bPtr[1] = 0;           // 0 the rest of the DWORD
+			bPtr[0] = (asBYTE)val;
+			bPtr[1] = 0;
 			bPtr[2] = 0;
 			bPtr[3] = 0;
 		}
+#endif
 		l_bc++;
 		NEXT_INSTRUCTION();
 
 	INSTRUCTION(asBC_iTOw):
+#if !defined(AS_BIG_ENDIAN)
+		*(l_fp - asBC_SWORDARG0(l_bc)) &= 0xffffU;
+#else
 		{
-			// *(l_fp - offset) points to an int, and will point to word afterwards
-
-			// We need to use volatile here to tell the compiler not to rearrange
-			// read and write operations during optimizations.
 			volatile asDWORD val  = *(l_fp - asBC_SWORDARG0(l_bc));
 			volatile asWORD *wPtr = (asWORD*)(l_fp - asBC_SWORDARG0(l_bc));
-			wPtr[0] = (asWORD)val; // write the word
-			wPtr[1] = 0;           // 0 the rest of the DWORD
+			wPtr[0] = (asWORD)val;
+			wPtr[1] = 0;
 		}
+#endif
 		l_bc++;
 		NEXT_INSTRUCTION();
 
@@ -4315,15 +4418,12 @@ static const void *const dispatch_table[256] = {
 		NEXT_INSTRUCTION();
 
 	INSTRUCTION(asBC_ClrHi):
-#if AS_SIZEOF_BOOL == 1
+#if AS_SIZEOF_BOOL == 1 && !defined(AS_BIG_ENDIAN)
+		*(asDWORD*)&m_regs.valueRegister &= 0xffU;
+#elif AS_SIZEOF_BOOL == 1
 		{
-			// Clear the upper bytes, so that trash data don't interfere with boolean operations
-
-			// We need to use volatile here to tell the compiler it cannot
-			// change the order of read and write operations on the pointer.
-
 			volatile asBYTE *ptr = (asBYTE*)&m_regs.valueRegister;
-			ptr[1] = 0;   // The boolean value is stored in the lower byte, so we clear the rest
+			ptr[1] = 0;
 			ptr[2] = 0;
 			ptr[3] = 0;
 		}
@@ -4642,10 +4742,20 @@ static const void *const dispatch_table[256] = {
 			{
 				// Release previous object held by destination pointer
 				if( *d != 0 && beh->release )
-					m_engine->CallObjectMethod(*d, beh->release);
+				{
+					if( beh->fastRelease )
+						beh->fastRelease(*d);
+					else
+						m_engine->CallObjectMethod(*d, beh->release);
+				}
 				// Increase ref counter of wanted object
 				if( s != 0 && beh->addref )
-					m_engine->CallObjectMethod(s, beh->addref);
+				{
+					if( beh->fastAddRef )
+						beh->fastAddRef(s);
+					else
+						m_engine->CallObjectMethod(s, beh->addref);
+				}
 			}
 
 			// Set the new object in the destination
@@ -5140,7 +5250,12 @@ void asCContext::CleanReturnObject()
 				asASSERT(beh->release || (m_regs.objectType->GetFlags() & asOBJ_NOCOUNT));
 
 				if (beh->release)
-					m_engine->CallObjectMethod(m_regs.objectRegister, beh->release);
+				{
+					if (beh->fastRelease)
+						beh->fastRelease(m_regs.objectRegister);
+					else
+						m_engine->CallObjectMethod(m_regs.objectRegister, beh->release);
+				}
 
 				m_regs.objectRegister = 0;
 			}
@@ -5927,7 +6042,8 @@ int asCContext::CallGeneric(asCScriptFunction *descr)
 		args += AS_PTR_SIZE;
 	}
 
-	if( descr->DoesReturnOnStack() )
+	const asBYTE genericFlags = sysFunc->genericFlags;
+	if( genericFlags & 1 )
 	{
 		// Skip the address where the return value will be stored
 		args += AS_PTR_SIZE;
@@ -5947,7 +6063,7 @@ int asCContext::CallGeneric(asCScriptFunction *descr)
 		// be thrown by the registered function.
 		try
 		{
-			if( descr->initializationCallback ) descr->initializationCallback(descr->initializationParameter);
+			if( __builtin_expect(descr->initializationCallback != 0, 0) ) descr->initializationCallback(descr->initializationParameter);
 			func(&gen);
 		}
 		catch (...)
@@ -5962,7 +6078,7 @@ int asCContext::CallGeneric(asCScriptFunction *descr)
 		m_regs.valueRegister = gen.returnVal;
 		m_regs.objectRegister = gen.objectRegister;
 	};
-	if (descr->IsVariadic())
+	if ( __builtin_expect((genericFlags & 2) != 0, 0) )
 	{
 		const asDWORD varArgCount = *args;
 
@@ -5989,7 +6105,7 @@ int asCContext::CallGeneric(asCScriptFunction *descr)
 		invoke(gen);
 	}
 	m_regs.objectType = descr->returnType.GetTypeInfo();
-	if( descr->returnType.IsObjectHandle() && !descr->returnType.IsReference() )
+	if( genericFlags & 4 )
 	{
 		void *returned = m_regs.objectRegister;
 		m_regs.objectRegister = m_engine->ResolveObjectReference(returned, m_regs.objectType);
@@ -6003,7 +6119,11 @@ int asCContext::CallGeneric(asCScriptFunction *descr)
 	if (sysFunc->returnAutoHandle && m_engine->ep.genericCallMode == 1 && m_regs.objectRegister)
 	{
 		asASSERT(!(descr->returnType.GetTypeInfo()->flags & asOBJ_NOCOUNT));
-		m_engine->CallObjectMethod(m_regs.objectRegister, CastToObjectType(descr->returnType.GetTypeInfo())->beh.addref);
+		asSTypeBehaviour &retBeh = CastToObjectType(descr->returnType.GetTypeInfo())->beh;
+		if (retBeh.fastAddRef)
+			retBeh.fastAddRef(m_regs.objectRegister);
+		else
+			m_engine->CallObjectMethod(m_regs.objectRegister, retBeh.addref);
 	}
 
 	// Clean up arguments
@@ -6018,7 +6138,10 @@ int asCContext::CallGeneric(asCScriptFunction *descr)
 			{
 				if( *addr != 0 )
 				{
-					m_engine->CallObjectMethod(*addr, clean->ot->beh.release);
+					if( clean->ot->beh.fastRelease )
+						clean->ot->beh.fastRelease(*addr);
+					else
+						m_engine->CallObjectMethod(*addr, clean->ot->beh.release);
 					*addr = 0;
 				}
 			}

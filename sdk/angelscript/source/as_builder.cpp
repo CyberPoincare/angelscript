@@ -2742,8 +2742,10 @@ int asCBuilder::RegisterInterface(asCScriptNode *node, asCScriptCode *file, asSN
 	// Use the default script class behaviours
 	st->beh.construct = 0;
 	st->beh.addref = engine->scriptTypeBehaviours.beh.addref;
+	st->beh.fastAddRef = engine->scriptTypeBehaviours.beh.fastAddRef;
 	engine->scriptFunctions[st->beh.addref]->AddRefInternal();
 	st->beh.release = engine->scriptTypeBehaviours.beh.release;
+	st->beh.fastRelease = engine->scriptTypeBehaviours.beh.fastRelease;
 	engine->scriptFunctions[st->beh.release]->AddRefInternal();
 	st->beh.copy = 0;
 

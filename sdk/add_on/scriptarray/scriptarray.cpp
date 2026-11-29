@@ -589,49 +589,55 @@ CScriptArray::CScriptArray(asUINT length, void *defVal, asITypeInfo *ti)
 
 void CScriptArray::SetValue(asUINT index, void *value)
 {
-	// At() will take care of the out-of-bounds checking, though
-	// if called from the application then nothing will be done
-	void *ptr = At(index);
-	if( ptr == 0 ) return;
+	void *ptr = 0;
+	if( buffer && index < buffer->numElements )
+	{
+		ptr = buffer->data + size_t(elementSize) * index;
+		if( (subTypeId & ~asTYPEID_MASK_SEQNBR) && !(subTypeId & asTYPEID_OBJHANDLE) )
+			ptr = *(void**)ptr;
+	}
+	else
+	{
+		ptr = At(index);
+		if( ptr == 0 ) return;
+	}
 
 	if ((subTypeId & ~asTYPEID_MASK_SEQNBR) && !(subTypeId & asTYPEID_OBJHANDLE))
 	{
 		asITypeInfo *subType = objType->GetSubType();
+		asIScriptEngine *engine = objType->GetEngine();
 		if (subType->GetFlags() & asOBJ_ASHANDLE)
 		{
-			// For objects that should work as handles we must use the opHndlAssign method
-			// TODO: Must support alternative syntaxes as well
-			// TODO: Move the lookup of the opHndlAssign method to Precache() so it is only done once
 			string decl = string(subType->GetName()) + "& opHndlAssign(const " + string(subType->GetName()) + "&in)";
 			asIScriptFunction* func = subType->GetMethodByDecl(decl.c_str());
 			if (func)
 			{
-				// TODO: Reuse active context if existing
-				asIScriptEngine* engine = objType->GetEngine();
 				asIScriptContext* ctx = engine->RequestContext();
 				ctx->Prepare(func);
 				ctx->SetObject(ptr);
 				ctx->SetArgAddress(0, value);
-				// TODO: Handle errors
 				ctx->Execute();
 				engine->ReturnContext(ctx);
 			}
 			else
 			{
-				// opHndlAssign doesn't exist, so try ordinary value assign instead
-				objType->GetEngine()->AssignScriptObject(ptr, value, subType);
+				engine->AssignScriptObject(ptr, value, subType);
 			}
 		}
 		else
-			objType->GetEngine()->AssignScriptObject(ptr, value, subType);
+			engine->AssignScriptObject(ptr, value, subType);
 	}
 	else if( subTypeId & asTYPEID_OBJHANDLE )
 	{
+		asITypeInfo *subType = objType->GetSubType();
+		asIScriptEngine *engine = objType->GetEngine();
 		void *tmp = *(void**)ptr;
-		*(void**)ptr = objType->GetEngine()->ResolveObjectReference(*(void**)value, objType->GetSubType());
-		objType->GetEngine()->AddRefScriptObject(*(void**)ptr, objType->GetSubType());
+		void *resolved = engine->ResolveObjectReference(*(void**)value, subType);
+		*(void**)ptr = resolved;
+		if( resolved )
+			engine->AddRefScriptObject(resolved, subType);
 		if( tmp )
-			objType->GetEngine()->ReleaseScriptObject(tmp, objType->GetSubType());
+			engine->ReleaseScriptObject(tmp, subType);
 	}
 	else if( subTypeId == asTYPEID_BOOL ||
 			 subTypeId == asTYPEID_INT8 ||

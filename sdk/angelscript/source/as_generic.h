@@ -90,8 +90,9 @@ public:
 //------------------------
 // internal
 //-------------------------
-	asCGeneric(asCScriptEngine *engine, asCScriptFunction *sysFunction, void *currentObject, asDWORD *stackPointer);
-	virtual ~asCGeneric();
+	asCGeneric(asCScriptEngine *engine_, asCScriptFunction *sysFunction_, void *currentObject_, asDWORD *stackPointer_)
+		: engine(engine_), sysFunction(sysFunction_), currentObject(currentObject_), stackPointer(stackPointer_), objectRegister(0), returnVal(0) {}
+	virtual ~asCGeneric() {}
 
 	void *GetReturnPointer();
 

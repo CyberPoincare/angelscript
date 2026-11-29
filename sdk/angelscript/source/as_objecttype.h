@@ -61,9 +61,14 @@ struct asSTypeBehaviour
 		copy = 0; 
 		addref = 0; 
 		release = 0; 
+		fastAddRef = 0;
+		fastRelease = 0;
 		gcGetRefCount = 0; 
 		gcSetFlag = 0; 
 		gcGetFlag = 0; 
+		fastGcGetRefCount = 0;
+		fastGcSetFlag = 0;
+		fastGcGetFlag = 0;
 		gcEnumReferences = 0; 
 		gcReleaseAllReferences = 0;
 		templateCallback = 0;
@@ -79,12 +84,17 @@ struct asSTypeBehaviour
 	int copy;
 	int addref;
 	int release;
+	void (*fastAddRef)(void*);
+	void (*fastRelease)(void*);
 	int templateCallback;
 
 	// GC behaviours
 	int gcGetRefCount;
 	int gcSetFlag;
 	int gcGetFlag;
+	int (*fastGcGetRefCount)(void*);
+	void (*fastGcSetFlag)(void*);
+	bool (*fastGcGetFlag)(void*);
 	int gcEnumReferences;
 	int gcReleaseAllReferences;
 

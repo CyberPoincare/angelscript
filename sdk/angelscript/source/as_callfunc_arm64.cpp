@@ -171,6 +171,9 @@ asQWORD CallSystemFunctionNative(asCContext *context, asCScriptFunction *descr, 
 			func = (*(asFUNCTION_t**)obj)[FuncPtrToUInt(func)/sizeof(void*)];
 		switch( sysFunc->nativeSimpleCall )
 		{
+		case asSSystemFunctionInterface::NSC_VOID:
+			((void (*)(void*))func)(obj);
+			return 0;
 		case asSSystemFunctionInterface::NSC_UINT:
 			return ((asDWORD (*)(void*))func)(obj);
 		case asSSystemFunctionInterface::NSC_BOOL:
@@ -200,6 +203,109 @@ asQWORD CallSystemFunctionNative(asCContext *context, asCScriptFunction *descr, 
 			// ARM64 的 this/OBJFIRST/OBJLAST 此签名均把对象传 x0，float 传 s0。
 			((void (*)(void*, float))func)(obj, *(float*)args);
 			return 0;
+		case asSSystemFunctionInterface::NSC_OBJ_PTR_VOID:
+			((void (*)(void*, void*))func)(obj, *(void**)args);
+			return 0;
+		case asSSystemFunctionInterface::NSC_OBJ_PTR_UINT:
+			return ((asDWORD (*)(void*, void*))func)(obj, *(void**)args);
+		case asSSystemFunctionInterface::NSC_OBJ_PTR_BOOL:
+			return ((bool (*)(void*, void*))func)(obj, *(void**)args);
+		case asSSystemFunctionInterface::NSC_OBJ_PTR_FLOAT:
+		{
+			const float result = ((float (*)(void*, void*))func)(obj, *(void**)args);
+			memcpy(&retQW, &result, sizeof(result));
+			return retQW;
+		}
+		case asSSystemFunctionInterface::NSC_OBJ_PTR_POINTER:
+			return asQWORD(asPWORD(((void* (*)(void*, void*))func)(obj, *(void**)args)));
+		case asSSystemFunctionInterface::NSC_OBJ_UINT_VOID:
+			((void (*)(void*, asDWORD))func)(obj, args[0]);
+			return 0;
+		case asSSystemFunctionInterface::NSC_OBJ_UINT_UINT:
+			return ((asDWORD (*)(void*, asDWORD))func)(obj, args[0]);
+		case asSSystemFunctionInterface::NSC_OBJ_UINT_BOOL:
+			return ((bool (*)(void*, asDWORD))func)(obj, args[0]);
+		case asSSystemFunctionInterface::NSC_OBJ_UINT_POINTER:
+			return asQWORD(asPWORD(((void* (*)(void*, asDWORD))func)(obj, args[0])));
+		case asSSystemFunctionInterface::NSC_CDECL_VOID:
+			((void (*)())func)();
+			return 0;
+		case asSSystemFunctionInterface::NSC_CDECL_UINT:
+			return ((asDWORD (*)())func)();
+		case asSSystemFunctionInterface::NSC_CDECL_BOOL:
+			return ((bool (*)())func)();
+		case asSSystemFunctionInterface::NSC_CDECL_FLOAT:
+		{
+			const float result = ((float (*)())func)();
+			memcpy(&retQW, &result, sizeof(result));
+			return retQW;
+		}
+		case asSSystemFunctionInterface::NSC_CDECL_POINTER:
+			return asQWORD(asPWORD(((void* (*)())func)()));
+		case asSSystemFunctionInterface::NSC_CDECL_PTR_VOID:
+			((void (*)(void*))func)(*(void**)args);
+			return 0;
+		case asSSystemFunctionInterface::NSC_CDECL_PTR_UINT:
+			return ((asDWORD (*)(void*))func)(*(void**)args);
+		case asSSystemFunctionInterface::NSC_CDECL_PTR_BOOL:
+			return ((bool (*)(void*))func)(*(void**)args);
+		case asSSystemFunctionInterface::NSC_CDECL_PTR_FLOAT:
+		{
+			const float result = ((float (*)(void*))func)(*(void**)args);
+			memcpy(&retQW, &result, sizeof(result));
+			return retQW;
+		}
+		case asSSystemFunctionInterface::NSC_CDECL_PTR_POINTER:
+			return asQWORD(asPWORD(((void* (*)(void*))func)(*(void**)args)));
+		case asSSystemFunctionInterface::NSC_CDECL_PTR2_BOOL:
+			return ((bool (*)(void*, void*))func)(((void**)args)[0], ((void**)args)[1]);
+		case asSSystemFunctionInterface::NSC_CDECL_PTR2_FLOAT:
+		{
+			const float result = ((float (*)(void*, void*))func)(((void**)args)[0], ((void**)args)[1]);
+			memcpy(&retQW, &result, sizeof(result));
+			return retQW;
+		}
+		case asSSystemFunctionInterface::NSC_CDECL_PTR2_POINTER:
+			return asQWORD(asPWORD(((void* (*)(void*, void*))func)(((void**)args)[0], ((void**)args)[1])));
+		case asSSystemFunctionInterface::NSC_OBJ_UINT_PTR_VOID:
+			((void (*)(void*, asDWORD, void*))func)(obj, args[0], *(void**)(args + 1));
+			return 0;
+		case asSSystemFunctionInterface::NSC_OBJ_FLOAT2_VOID:
+			((void (*)(void*, float, float))func)(obj, ((float*)args)[0], ((float*)args)[1]);
+			return 0;
+		case asSSystemFunctionInterface::NSC_OBJ_UINT2_UINT:
+			return ((asDWORD (*)(void*, asDWORD, asDWORD))func)(obj, args[0], args[1]);
+		case asSSystemFunctionInterface::NSC_OBJ_UINT2_BOOL:
+			return ((bool (*)(void*, asDWORD, asDWORD))func)(obj, args[0], args[1]);
+		case asSSystemFunctionInterface::NSC_CDECL_FLOAT_FLOAT:
+		{
+			const float result = ((float (*)(float))func)(*(float*)args);
+			memcpy(&retQW, &result, sizeof(result));
+			return retQW;
+		}
+		case asSSystemFunctionInterface::NSC_OBJ_FLOAT_FLOAT:
+		{
+			const float result = ((float (*)(void*, float))func)(obj, *(float*)args);
+			memcpy(&retQW, &result, sizeof(result));
+			return retQW;
+		}
+		case asSSystemFunctionInterface::NSC_OBJ_FLOAT_BOOL:
+			return ((bool (*)(void*, float))func)(obj, *(float*)args);
+		case asSSystemFunctionInterface::NSC_OBJ_PTR2_VOID:
+			((void (*)(void*, void*, void*))func)(obj, ((void**)args)[0], ((void**)args)[1]);
+			return 0;
+		case asSSystemFunctionInterface::NSC_OBJ_PTR2_BOOL:
+			return ((bool (*)(void*, void*, void*))func)(obj, ((void**)args)[0], ((void**)args)[1]);
+		case asSSystemFunctionInterface::NSC_OBJ_PTR2_POINTER:
+			return asQWORD(asPWORD(((void* (*)(void*, void*, void*))func)(obj, ((void**)args)[0], ((void**)args)[1])));
+		case asSSystemFunctionInterface::NSC_OBJ_PTR_FLOAT_VOID:
+			((void (*)(void*, void*, float))func)(obj, *(void**)args, *(float*)(args + AS_PTR_SIZE));
+			return 0;
+		case asSSystemFunctionInterface::NSC_OBJ_PTR_UINT_VOID:
+			((void (*)(void*, void*, asDWORD))func)(obj, *(void**)args, args[AS_PTR_SIZE]);
+			return 0;
+		case asSSystemFunctionInterface::NSC_CDECL_PTR_UINT_POINTER:
+			return asQWORD(asPWORD(((void* (*)(void*, asDWORD))func)(*(void**)args, args[AS_PTR_SIZE])));
 		default:
 			asASSERT(false);
 		}

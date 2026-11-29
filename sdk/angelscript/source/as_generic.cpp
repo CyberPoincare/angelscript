@@ -43,23 +43,6 @@
 
 BEGIN_AS_NAMESPACE
 
-// internal
-asCGeneric::asCGeneric(asCScriptEngine *engine, asCScriptFunction *sysFunction, void *currentObject, asDWORD *stackPointer)
-{
-	this->engine = engine;
-	this->sysFunction = sysFunction;
-	this->currentObject = currentObject;
-	this->stackPointer = stackPointer;
-	
-	objectRegister = 0;
-	returnVal = 0;
-}
-
-// internal
-asCGeneric::~asCGeneric()
-{
-}
-
 // interface
 void *asCGeneric::GetAuxiliary() const
 {
@@ -115,6 +98,17 @@ asBYTE asCGeneric::GetArgByte(asUINT arg)
 	if( arg >= (unsigned)sysFunction->parameterTypes.GetLength() )
 		return 0;
 
+	const asSSystemFunctionInterface *intf = sysFunction->sysFuncIntf;
+	if( arg < intf->genericArgFixedTypeIds.GetLength() )
+	{
+		const int fixedId = intf->genericArgFixedTypeIds[arg];
+		if( fixedId == asTYPEID_BOOL || fixedId == asTYPEID_INT8 || fixedId == asTYPEID_UINT8 )
+		{
+			if( !sysFunction->parameterTypes[arg].IsReference() )
+				return *(asBYTE*)&stackPointer[arg == 0 ? 0 : intf->genericArgOffsets[arg]];
+		}
+	}
+
 	// Verify that the type is correct
 	asCDataType *dt = &sysFunction->parameterTypes[arg];
 	if( (dt->IsObject() || dt->IsFuncdef()) || dt->IsReference() )
@@ -157,6 +151,17 @@ asDWORD asCGeneric::GetArgDWord(asUINT arg)
 	if( arg >= (unsigned)sysFunction->parameterTypes.GetLength() )
 		return 0;
 
+	const asSSystemFunctionInterface *intf = sysFunction->sysFuncIntf;
+	if( arg < intf->genericArgFixedTypeIds.GetLength() )
+	{
+		const int fixedId = intf->genericArgFixedTypeIds[arg];
+		if( fixedId == asTYPEID_INT32 || fixedId == asTYPEID_UINT32 || fixedId == asTYPEID_FLOAT )
+		{
+			if( !sysFunction->parameterTypes[arg].IsReference() )
+				return *(asDWORD*)&stackPointer[arg == 0 ? 0 : intf->genericArgOffsets[arg]];
+		}
+	}
+
 	// Verify that the type is correct
 	asCDataType *dt = &sysFunction->parameterTypes[arg];
 	if( (dt->IsObject() || dt->IsFuncdef()) || dt->IsReference() )
@@ -198,6 +203,17 @@ float asCGeneric::GetArgFloat(asUINT arg)
 {
 	if( arg >= (unsigned)sysFunction->parameterTypes.GetLength() )
 		return 0;
+
+	const asSSystemFunctionInterface *intf = sysFunction->sysFuncIntf;
+	if( arg < intf->genericArgFixedTypeIds.GetLength() )
+	{
+		const int fixedId = intf->genericArgFixedTypeIds[arg];
+		if( fixedId == asTYPEID_FLOAT || fixedId == asTYPEID_INT32 || fixedId == asTYPEID_UINT32 )
+		{
+			if( !sysFunction->parameterTypes[arg].IsReference() )
+				return *(float*)(&stackPointer[arg == 0 ? 0 : intf->genericArgOffsets[arg]]);
+		}
+	}
 
 	// Verify that the type is correct
 	asCDataType *dt = &sysFunction->parameterTypes[arg];
@@ -302,114 +318,150 @@ int asCGeneric::GetArgTypeId(asUINT arg, asDWORD *flags) const
 		*flags |= sysFunction->parameterTypes[arg].IsReadOnly() ? asTM_CONST : 0;
 	}
 
+	asCArray<int> &fixedIds = sysFunction->sysFuncIntf->genericArgFixedTypeIds;
+	if( arg < fixedIds.GetLength() )
+	{
+		const int fixedId = fixedIds[arg];
+		if( fixedId >= 0 )
+			return fixedId;
+		if( fixedId == -1 )
+			return stackPointer[GetArgOffset(arg) + AS_PTR_SIZE];
+		const int resolved = engine->GetTypeIdFromDataType(sysFunction->parameterTypes[arg]);
+		if( resolved >= 0 )
+			fixedIds[arg] = resolved;
+		return resolved;
+	}
+
 	asCDataType *dt = &sysFunction->parameterTypes[arg];
 	if( dt->GetTokenType() != ttQuestion )
 		return engine->GetTypeIdFromDataType(*dt);
 	else
-	{
-		int offset = GetArgOffset(arg);
-
-		// Skip the actual value to get to the type id
-		offset += AS_PTR_SIZE;
-
-		// Get the value
-		return stackPointer[offset];
-	}
+		return stackPointer[GetArgOffset(arg) + AS_PTR_SIZE];
 }
 
 // interface
 int asCGeneric::SetReturnByte(asBYTE val)
 {
-	// Verify the type of the return value
-	if( (sysFunction->returnType.IsObject() || sysFunction->returnType.IsFuncdef()) || sysFunction->returnType.IsReference() )
+	const asCDataType &rt = sysFunction->returnType;
+	if( !rt.IsObject() && !rt.IsFuncdef() && !rt.IsReference() )
+	{
+		const eTokenType tok = rt.GetTokenType();
+		if( tok == ttBool || tok == ttInt8 || tok == ttUInt8 )
+		{
+			*(asBYTE*)&returnVal = val;
+			return 0;
+		}
+	}
+	if( (rt.IsObject() || rt.IsFuncdef()) || rt.IsReference() )
 		return asINVALID_TYPE;
-
-	if( sysFunction->returnType.GetSizeInMemoryBytes() != 1 )
+	if( rt.GetSizeInMemoryBytes() != 1 )
 		return asINVALID_TYPE;
-
-	// Store the value
 	*(asBYTE*)&returnVal = val;
-
 	return 0;
 }
 
 // interface
 int asCGeneric::SetReturnWord(asWORD val)
 {
-	// Verify the type of the return value
-	if( (sysFunction->returnType.IsObject() || sysFunction->returnType.IsFuncdef()) || sysFunction->returnType.IsReference() )
+	const asCDataType &rt = sysFunction->returnType;
+	if( !rt.IsObject() && !rt.IsFuncdef() && !rt.IsReference() )
+	{
+		const eTokenType tok = rt.GetTokenType();
+		if( tok == ttInt16 || tok == ttUInt16 )
+		{
+			*(asWORD*)&returnVal = val;
+			return 0;
+		}
+	}
+	if( (rt.IsObject() || rt.IsFuncdef()) || rt.IsReference() )
 		return asINVALID_TYPE;
-
-	if( sysFunction->returnType.GetSizeInMemoryBytes() != 2 )
+	if( rt.GetSizeInMemoryBytes() != 2 )
 		return asINVALID_TYPE;
-
-	// Store the value
 	*(asWORD*)&returnVal = val;
-
 	return 0;
 }
 
 // interface
 int asCGeneric::SetReturnDWord(asDWORD val)
 {
-	// Verify the type of the return value
-	if( (sysFunction->returnType.IsObject() || sysFunction->returnType.IsFuncdef()) || sysFunction->returnType.IsReference() )
+	const asCDataType &rt = sysFunction->returnType;
+	if( !rt.IsObject() && !rt.IsFuncdef() && !rt.IsReference() )
+	{
+		const eTokenType tok = rt.GetTokenType();
+		if( tok == ttInt || tok == ttUInt || tok == ttFloat )
+		{
+			*(asDWORD*)&returnVal = val;
+			return 0;
+		}
+	}
+	if( (rt.IsObject() || rt.IsFuncdef()) || rt.IsReference() )
 		return asINVALID_TYPE;
-
-	if( sysFunction->returnType.GetSizeInMemoryBytes() != 4 )
+	if( rt.GetSizeInMemoryBytes() != 4 )
 		return asINVALID_TYPE;
-
-	// Store the value
 	*(asDWORD*)&returnVal = val;
-
 	return 0;
 }
 
 // interface
 int asCGeneric::SetReturnQWord(asQWORD val)
 {
-	// Verify the type of the return value
-	if( (sysFunction->returnType.IsObject() || sysFunction->returnType.IsFuncdef()) || sysFunction->returnType.IsReference() )
+	const asCDataType &rt = sysFunction->returnType;
+	if( !rt.IsObject() && !rt.IsFuncdef() && !rt.IsReference() )
+	{
+		const eTokenType tok = rt.GetTokenType();
+		if( tok == ttInt64 || tok == ttUInt64 || tok == ttDouble )
+		{
+			returnVal = val;
+			return 0;
+		}
+	}
+	if( (rt.IsObject() || rt.IsFuncdef()) || rt.IsReference() )
 		return asINVALID_TYPE;
-
-	if( sysFunction->returnType.GetSizeOnStackDWords() != 2 )
+	if( rt.GetSizeOnStackDWords() != 2 )
 		return asINVALID_TYPE;
-
-	// Store the value
 	returnVal = val;
-
 	return 0;
 }
 
 // interface
 int asCGeneric::SetReturnFloat(float val)
 {
-	// Verify the type of the return value
-	if( (sysFunction->returnType.IsObject() || sysFunction->returnType.IsFuncdef()) || sysFunction->returnType.IsReference() )
+	const asCDataType &rt = sysFunction->returnType;
+	if( !rt.IsObject() && !rt.IsFuncdef() && !rt.IsReference() )
+	{
+		const eTokenType tok = rt.GetTokenType();
+		if( tok == ttFloat || tok == ttInt || tok == ttUInt )
+		{
+			*(float*)&returnVal = val;
+			return 0;
+		}
+	}
+	if( (rt.IsObject() || rt.IsFuncdef()) || rt.IsReference() )
 		return asINVALID_TYPE;
-
-	if( sysFunction->returnType.GetSizeOnStackDWords() != 1 )
+	if( rt.GetSizeOnStackDWords() != 1 )
 		return asINVALID_TYPE;
-
-	// Store the value
 	*(float*)&returnVal = val;
-
 	return 0;
 }
 
 // interface
 int asCGeneric::SetReturnDouble(double val)
 {
-	// Verify the type of the return value
-	if( (sysFunction->returnType.IsObject() || sysFunction->returnType.IsFuncdef()) || sysFunction->returnType.IsReference() )
+	const asCDataType &rt = sysFunction->returnType;
+	if( !rt.IsObject() && !rt.IsFuncdef() && !rt.IsReference() )
+	{
+		const eTokenType tok = rt.GetTokenType();
+		if( tok == ttDouble || tok == ttInt64 || tok == ttUInt64 )
+		{
+			*(double*)&returnVal = val;
+			return 0;
+		}
+	}
+	if( (rt.IsObject() || rt.IsFuncdef()) || rt.IsReference() )
 		return asINVALID_TYPE;
-
-	if( sysFunction->returnType.GetSizeOnStackDWords() != 2 )
+	if( rt.GetSizeOnStackDWords() != 2 )
 		return asINVALID_TYPE;
-
-	// Store the value
 	*(double*)&returnVal = val;
-
 	return 0;
 }
 
@@ -462,7 +514,12 @@ int asCGeneric::SetReturnObject(void *obj)
 		{
 			asSTypeBehaviour *beh = &CastToObjectType(dt->GetTypeInfo())->beh;
 			if (obj && beh && beh->addref)
-				engine->CallObjectMethod(obj, beh->addref);
+			{
+				if (beh->fastAddRef)
+					beh->fastAddRef(obj);
+				else
+					engine->CallObjectMethod(obj, beh->addref);
+			}
 		}
 	}
 	else

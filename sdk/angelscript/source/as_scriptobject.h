@@ -80,6 +80,7 @@ public:
 	// Memory management
 	int                    AddRef() const;
 	int                    Release() const;
+	bool                   TryReleaseFast() const;
 	asILockableSharedBool *GetWeakRefFlag() const;
 
 	// Type info
@@ -151,7 +152,57 @@ protected:
 		asCArray<asPWORD>      userData;
 	};
 	mutable SExtra *extra;
+
+private:
+	void ReportResurrectingObject() const;
+	int  ReleaseSlow() const;
+	int  ReleaseZeroAfterDec() const;
 };
+
+inline int asCScriptObject::AddRef() const
+{
+#if defined(__GNUC__) || defined(__clang__)
+	if( __builtin_expect(hasRefCountReachedZero, 0) )
+#else
+	if( hasRefCountReachedZero )
+#endif
+		ReportResurrectingObject();
+	gcFlag = false;
+	return refCount.atomicInc();
+}
+
+inline int asCScriptObject::Release() const
+{
+#if defined(__GNUC__) || defined(__clang__)
+	if( __builtin_expect(refCount.get() > 1, 1) )
+#else
+	if( refCount.get() > 1 )
+#endif
+	{
+		gcFlag = false;
+		int r = refCount.atomicDec();
+#if defined(__GNUC__) || defined(__clang__)
+		if( __builtin_expect(r > 0, 1) )
+#else
+		if( r > 0 )
+#endif
+			return r;
+		return ReleaseZeroAfterDec();
+	}
+	return ReleaseSlow();
+}
+
+inline bool asCScriptObject::TryReleaseFast() const
+{
+#if defined(__GNUC__) || defined(__clang__)
+	if( __builtin_expect(refCount.get() <= 1, 0) )
+#else
+	if( refCount.get() <= 1 )
+#endif
+		return false;
+	gcFlag = false;
+	return refCount.tryDecIfGreaterThanOne();
+}
 
 void ScriptObject_Construct(asCObjectType *objType, asCScriptObject *self);
 asCScriptObject &ScriptObject_Assignment(asCScriptObject *other, asCScriptObject *self);

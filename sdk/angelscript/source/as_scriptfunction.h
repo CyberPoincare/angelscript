@@ -335,6 +335,8 @@ public:
 	asSFunctionTraits            traits;
 	asCObjectType               *objectType;
 	int                          signatureId;
+	int                          cachedSpaceNeededForArgs = -1;
+	asUINT                       cachedSpaceParamLen = 0;
 
 	int                          id;
 
@@ -409,6 +411,18 @@ public:
 
 const char * const DELEGATE_FACTORY = "$dlgte";
 asCScriptFunction *CreateDelegate(asCScriptFunction *func, void *obj);
+
+extern std::atomic<bool> g_anyNativeByteCodeExposed;
+inline bool IsNativeByteCodeExposed(const asCScriptFunction::ScriptFunctionData *data)
+{
+#if defined(__GNUC__) || defined(__clang__)
+	return __builtin_expect(g_anyNativeByteCodeExposed.load(std::memory_order_relaxed), 0) &&
+	       data->nativeByteCodeExposed.load(std::memory_order_acquire);
+#else
+	return g_anyNativeByteCodeExposed.load(std::memory_order_relaxed) &&
+	       data->nativeByteCodeExposed.load(std::memory_order_acquire);
+#endif
+}
 
 END_AS_NAMESPACE
 

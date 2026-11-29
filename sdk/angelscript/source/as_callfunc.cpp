@@ -182,6 +182,10 @@ int PrepareSystemFunctionGeneric(asCScriptFunction *func, asSSystemFunctionInter
 	asASSERT(internal->callConv == ICC_GENERIC_METHOD || internal->callConv == ICC_GENERIC_FUNC);
 	internal->scalarCall = asSSystemFunctionInterface::SC_NONE;
 	internal->directPointerMethod = false;
+	internal->genericFlags =
+		(func->DoesReturnOnStack() ? 1 : 0) |
+		(func->IsVariadic() ? 2 : 0) |
+		((func->returnType.IsObjectHandle() && !func->returnType.IsReference()) ? 4 : 0);
 
 	// Calculate the size needed for the parameters
 	internal->paramSize = func->GetSpaceNeededForArguments();
@@ -189,11 +193,46 @@ int PrepareSystemFunctionGeneric(asCScriptFunction *func, asSSystemFunctionInter
 	// Prepare the clean up instructions for the function arguments
 	internal->cleanArgs.SetLength(0);
 	internal->genericArgOffsets.SetLength(func->parameterTypes.GetLength());
+	internal->genericArgFixedTypeIds.SetLength(func->parameterTypes.GetLength());
 	int offset = 0;
 	for( asUINT n = 0; n < func->parameterTypes.GetLength(); n++ )
 	{
 		asCDataType &dt = func->parameterTypes[n];
 		internal->genericArgOffsets[n] = offset;
+		int fixedTypeId = -2;
+		if( dt.GetTokenType() == ttQuestion )
+			fixedTypeId = -1;
+		else if( dt.IsNullHandle() )
+			fixedTypeId = asTYPEID_VOID;
+		else if( dt.GetTypeInfo() == 0 )
+		{
+			switch( dt.GetTokenType() )
+			{
+			case ttVoid:   fixedTypeId = asTYPEID_VOID;   break;
+			case ttBool:   fixedTypeId = asTYPEID_BOOL;   break;
+			case ttInt8:   fixedTypeId = asTYPEID_INT8;   break;
+			case ttInt16:  fixedTypeId = asTYPEID_INT16;  break;
+			case ttInt:    fixedTypeId = asTYPEID_INT32;  break;
+			case ttInt64:  fixedTypeId = asTYPEID_INT64;  break;
+			case ttUInt8:  fixedTypeId = asTYPEID_UINT8;  break;
+			case ttUInt16: fixedTypeId = asTYPEID_UINT16; break;
+			case ttUInt:   fixedTypeId = asTYPEID_UINT32; break;
+			case ttUInt64: fixedTypeId = asTYPEID_UINT64; break;
+			case ttFloat:  fixedTypeId = asTYPEID_FLOAT;  break;
+			case ttDouble: fixedTypeId = asTYPEID_DOUBLE; break;
+			default: break;
+			}
+		}
+		else if( dt.GetTypeInfo()->typeId != -1 && !(dt.GetTypeInfo()->flags & asOBJ_TEMPLATE_SUBTYPE) )
+		{
+			fixedTypeId = dt.GetTypeInfo()->typeId;
+			if( !(dt.GetTypeInfo()->flags & asOBJ_ASHANDLE) )
+			{
+				if( dt.IsObjectHandle() ) fixedTypeId |= asTYPEID_OBJHANDLE;
+				if( dt.IsHandleToConst() ) fixedTypeId |= asTYPEID_HANDLETOCONST;
+			}
+		}
+		internal->genericArgFixedTypeIds[n] = fixedTypeId;
 
 		if( (dt.IsObject() || dt.IsFuncdef()) && !dt.IsReference() )
 		{
@@ -591,26 +630,90 @@ int PrepareSystemFunction(asCScriptFunction *func, asSSystemFunctionInterface *i
 	// 无需把固定的单个 x0/s0/d0 签名重新装进通用 GP/FP/栈参数数组。
 	// Starsector 定制：CDECL 的五个 float 参数仍由公共调用者处理初始化、异常与返回值；
 	// 这里只省去固定 s0--s4 的通用参数数组打包。
-	if( internal->callConv == ICC_CDECL && !internal->hostReturnInMemory &&
-	    !func->IsVariadic() && !func->returnType.IsReference() &&
-	    func->returnType.GetTokenType() == ttFloat && func->parameterTypes.GetLength() == 5 )
+	const auto isPointerArg = [](const asCDataType &dt) -> bool
 	{
-		bool fiveFloats = true;
-		for( asUINT i=0;i<5;i++ )
-			fiveFloats = fiveFloats && !func->parameterTypes[i].IsReference() &&
-			             func->parameterTypes[i].GetTokenType() == ttFloat;
-		if( fiveFloats ) internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_FLOAT_FUNCTION_FIVE;
+		return (dt.IsReference() || dt.IsObjectHandle()) && dt.GetTokenType() != ttQuestion;
+	};
+	const auto isDWordScalarType = [](const asCDataType &dt) -> bool
+	{
+		return !dt.IsReference() && !dt.IsObject() &&
+		       (dt.GetTokenType() == ttUInt || dt.GetTokenType() == ttInt ||
+		        (dt.IsEnumType() && dt.GetSizeInMemoryBytes() == 4));
+	};
+	if( internal->callConv == ICC_CDECL && !internal->hostReturnInMemory && !func->IsVariadic() )
+	{
+		if( func->parameterTypes.GetLength() == 0 )
+		{
+			if( func->returnType.IsReference() || func->returnType.IsObjectHandle() )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_POINTER;
+			else if( func->returnType.GetTokenType() == ttVoid )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_VOID;
+			else if( isDWordScalarType(func->returnType) )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_UINT;
+			else if( func->returnType.GetTokenType() == ttBool )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_BOOL;
+			else if( func->returnType.GetTokenType() == ttFloat )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_FLOAT;
+		}
+		else if( func->parameterTypes.GetLength() == 1 && isPointerArg(func->parameterTypes[0]) )
+		{
+			if( func->returnType.IsReference() || func->returnType.IsObjectHandle() )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_PTR_POINTER;
+			else if( func->returnType.GetTokenType() == ttVoid )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_PTR_VOID;
+			else if( isDWordScalarType(func->returnType) )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_PTR_UINT;
+			else if( func->returnType.GetTokenType() == ttBool )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_PTR_BOOL;
+			else if( func->returnType.GetTokenType() == ttFloat )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_PTR_FLOAT;
+		}
+		else if( func->parameterTypes.GetLength() == 1 && !func->parameterTypes[0].IsReference() &&
+		         func->parameterTypes[0].GetTokenType() == ttFloat &&
+		         !func->returnType.IsReference() && func->returnType.GetTokenType() == ttFloat )
+		{
+			internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_FLOAT_FLOAT;
+		}
+		else if( func->parameterTypes.GetLength() == 2 &&
+		         isPointerArg(func->parameterTypes[0]) && isDWordScalarType(func->parameterTypes[1]) &&
+		         (func->returnType.IsReference() || func->returnType.IsObjectHandle()) )
+		{
+			internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_PTR_UINT_POINTER;
+		}
+		else if( func->parameterTypes.GetLength() == 2 &&
+		         isPointerArg(func->parameterTypes[0]) && isPointerArg(func->parameterTypes[1]) )
+		{
+			if( func->returnType.IsReference() || func->returnType.IsObjectHandle() )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_PTR2_POINTER;
+			else if( func->returnType.GetTokenType() == ttBool )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_PTR2_BOOL;
+			else if( func->returnType.GetTokenType() == ttFloat )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_PTR2_FLOAT;
+		}
+		else if( !func->returnType.IsReference() &&
+		         func->returnType.GetTokenType() == ttFloat && func->parameterTypes.GetLength() == 5 )
+		{
+			bool fiveFloats = true;
+			for( asUINT i=0;i<5;i++ )
+				fiveFloats = fiveFloats && !func->parameterTypes[i].IsReference() &&
+				             func->parameterTypes[i].GetTokenType() == ttFloat;
+			if( fiveFloats ) internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_FLOAT_FUNCTION_FIVE;
+		}
 	}
 	const bool simpleObjectCall = internal->callConv == ICC_THISCALL ||
 		internal->callConv == ICC_VIRTUAL_THISCALL || internal->callConv == ICC_CDECL_OBJFIRST ||
 		internal->callConv == ICC_CDECL_OBJLAST;
+	const bool objFirstCall = internal->callConv == ICC_THISCALL ||
+		internal->callConv == ICC_VIRTUAL_THISCALL || internal->callConv == ICC_CDECL_OBJFIRST;
 	if( simpleObjectCall && !internal->hostReturnInMemory && !func->IsVariadic() )
 	{
 		if( func->parameterTypes.GetLength() == 0 )
 		{
 			if( func->returnType.IsReference() || func->returnType.IsObjectHandle() )
 				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_POINTER;
-			else if( func->returnType.GetTokenType() == ttUInt || func->returnType.GetTokenType() == ttInt )
+			else if( func->returnType.GetTokenType() == ttVoid )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_VOID;
+			else if( isDWordScalarType(func->returnType) )
 				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_UINT;
 			else if( func->returnType.GetTokenType() == ttBool )
 				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_BOOL;
@@ -619,9 +722,100 @@ int PrepareSystemFunction(asCScriptFunction *func, asSSystemFunctionInterface *i
 			else if( func->returnType.GetTokenType() == ttDouble )
 				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_DOUBLE;
 		}
-		else if( func->parameterTypes.GetLength() == 1 && func->returnType.GetTokenType() == ttVoid &&
+		else if( func->parameterTypes.GetLength() == 1 &&
 			!func->parameterTypes[0].IsReference() && func->parameterTypes[0].GetTokenType() == ttFloat )
-			internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_VOID_FLOAT;
+		{
+			if( func->returnType.GetTokenType() == ttVoid )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_VOID_FLOAT;
+			else if( objFirstCall && !func->returnType.IsReference() && func->returnType.GetTokenType() == ttFloat )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_FLOAT_FLOAT;
+			else if( objFirstCall && !func->returnType.IsReference() && func->returnType.GetTokenType() == ttBool )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_FLOAT_BOOL;
+		}
+		else if( objFirstCall && func->parameterTypes.GetLength() == 1 && isPointerArg(func->parameterTypes[0]) )
+		{
+			if( func->returnType.IsReference() || func->returnType.IsObjectHandle() )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_PTR_POINTER;
+			else if( func->returnType.GetTokenType() == ttVoid )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_PTR_VOID;
+			else if( isDWordScalarType(func->returnType) )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_PTR_UINT;
+			else if( func->returnType.GetTokenType() == ttBool )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_PTR_BOOL;
+			else if( func->returnType.GetTokenType() == ttFloat )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_PTR_FLOAT;
+		}
+		else if( objFirstCall && func->parameterTypes.GetLength() == 1 && isDWordScalarType(func->parameterTypes[0]) )
+		{
+			if( func->returnType.IsReference() || func->returnType.IsObjectHandle() )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_UINT_POINTER;
+			else if( func->returnType.GetTokenType() == ttVoid )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_UINT_VOID;
+			else if( isDWordScalarType(func->returnType) )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_UINT_UINT;
+			else if( func->returnType.GetTokenType() == ttBool )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_UINT_BOOL;
+		}
+		else if( objFirstCall && func->parameterTypes.GetLength() == 2 )
+		{
+			if( isDWordScalarType(func->parameterTypes[0]) && isPointerArg(func->parameterTypes[1]) &&
+			    func->returnType.GetTokenType() == ttVoid )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_UINT_PTR_VOID;
+			else if( !func->parameterTypes[0].IsReference() && func->parameterTypes[0].GetTokenType() == ttFloat &&
+			         !func->parameterTypes[1].IsReference() && func->parameterTypes[1].GetTokenType() == ttFloat &&
+			         func->returnType.GetTokenType() == ttVoid )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_FLOAT2_VOID;
+			else if( isDWordScalarType(func->parameterTypes[0]) && isDWordScalarType(func->parameterTypes[1]) )
+			{
+				if( isDWordScalarType(func->returnType) )
+					internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_UINT2_UINT;
+				else if( func->returnType.GetTokenType() == ttBool )
+					internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_UINT2_BOOL;
+			}
+			else if( isPointerArg(func->parameterTypes[0]) && isPointerArg(func->parameterTypes[1]) )
+			{
+				if( func->returnType.GetTokenType() == ttVoid )
+					internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_PTR2_VOID;
+				else if( func->returnType.GetTokenType() == ttBool )
+					internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_PTR2_BOOL;
+				else if( func->returnType.IsReference() || func->returnType.IsObjectHandle() )
+					internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_PTR2_POINTER;
+			}
+			else if( isPointerArg(func->parameterTypes[0]) && !func->parameterTypes[1].IsReference() &&
+			         func->parameterTypes[1].GetTokenType() == ttFloat && func->returnType.GetTokenType() == ttVoid )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_PTR_FLOAT_VOID;
+			else if( isPointerArg(func->parameterTypes[0]) && isDWordScalarType(func->parameterTypes[1]) &&
+			         func->returnType.GetTokenType() == ttVoid )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_PTR_UINT_VOID;
+		}
+	}
+	bool allReleaseClean = true;
+	for( asUINT k = 0; k < internal->cleanArgs.GetLength(); ++k )
+	{
+		if( internal->cleanArgs[k].op != 0 )
+		{
+			allReleaseClean = false;
+			break;
+		}
+	}
+	if( internal->nativeSimpleCall != asSSystemFunctionInterface::NSC_NONE &&
+	    allReleaseClean &&
+	    !func->DoesReturnOnStack() && !internal->auxiliary &&
+	    internal->compositeOffset == 0 && !internal->isCompositeIndirect &&
+	    (internal->callConv < ICC_THISCALL || (internal->baseOffset >> 1) == 0) )
+	{
+		const bool retByValObj = (func->returnType.IsObject() || func->returnType.IsFuncdef()) &&
+		                         !func->returnType.IsReference() && !func->returnType.IsObjectHandle();
+		if( !retByValObj )
+		{
+			internal->directSimpleCall = true;
+			if( func->returnType.IsObjectHandle() && !func->returnType.IsReference() )
+				internal->directRetDisposition = 2;
+			else if( internal->hostReturnSize == 0 )
+				internal->directRetDisposition = 0;
+			else
+				internal->directRetDisposition = 1;
+		}
 	}
 #endif
 #endif // !defined(AS_MAX_PORTABILITY)
@@ -705,6 +899,249 @@ int CallSystemFunction(int id, asCContext *context)
 	int callConv = sysFunc->callConv;
 	if( callConv == ICC_GENERIC_FUNC || callConv == ICC_GENERIC_METHOD )
 		return context->CallGeneric(descr);
+
+#if defined(AS_ARM64) && !defined(AS_BIG_ENDIAN) && !defined(AS_MAX_PORTABILITY)
+	// Starsector：在满足零偏移、无栈返回、无实参清理与无初始化回调时直接在入口完成寄存器调用，
+	// 省去通用栈帧打包与跨编译单元转跳，保留完全相同的空指针、C++ 异常与返回引用语义。
+	if( sysFunc->directSimpleCall )
+	{
+		asDWORD *args = context->m_regs.stackPointer;
+		int popSize = sysFunc->paramSize;
+		void *obj = 0;
+		if( callConv >= ICC_THISCALL )
+		{
+			popSize += AS_PTR_SIZE;
+			obj = (void*)*(asPWORD*)(args);
+			if( obj == 0 )
+			{
+				context->SetInternalException(TXT_NULL_POINTER_ACCESS);
+				return 0;
+			}
+			args += AS_PTR_SIZE;
+		}
+		context->m_regs.objectType = descr->returnType.GetTypeInfo();
+		context->m_callingSystemFunction = descr;
+		asQWORD retVal = 0;
+		asFUNCTION_t func = sysFunc->func;
+#ifndef AS_NO_EXCEPTIONS
+		try
+#endif
+		{
+			if( descr->initializationCallback )
+				descr->initializationCallback(descr->initializationParameter);
+			if( callConv == ICC_VIRTUAL_THISCALL )
+				func = (*(asFUNCTION_t**)obj)[FuncPtrToUInt(func)/sizeof(void*)];
+			switch( sysFunc->nativeSimpleCall )
+			{
+			case asSSystemFunctionInterface::NSC_VOID:
+				((void (*)(void*))func)(obj);
+				break;
+			case asSSystemFunctionInterface::NSC_UINT:
+				retVal = ((asDWORD (*)(void*))func)(obj);
+				break;
+			case asSSystemFunctionInterface::NSC_BOOL:
+				retVal = ((bool (*)(void*))func)(obj);
+				break;
+			case asSSystemFunctionInterface::NSC_FLOAT:
+			{
+				const float r = ((float (*)(void*))func)(obj);
+				memcpy(&retVal, &r, sizeof(r));
+				break;
+			}
+			case asSSystemFunctionInterface::NSC_DOUBLE:
+			{
+				const double r = ((double (*)(void*))func)(obj);
+				memcpy(&retVal, &r, sizeof(r));
+				break;
+			}
+			case asSSystemFunctionInterface::NSC_POINTER:
+				retVal = asQWORD(asPWORD(((void* (*)(void*))func)(obj)));
+				break;
+			case asSSystemFunctionInterface::NSC_FLOAT_FUNCTION_FIVE:
+			{
+				const float r = ((float (*)(float,float,float,float,float))func)(
+					((float*)args)[0],((float*)args)[1],((float*)args)[2],((float*)args)[3],((float*)args)[4]);
+				memcpy(&retVal, &r, sizeof(r));
+				break;
+			}
+			case asSSystemFunctionInterface::NSC_VOID_FLOAT:
+				((void (*)(void*, float))func)(obj, *(float*)args);
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_PTR_VOID:
+				((void (*)(void*, void*))func)(obj, *(void**)args);
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_PTR_UINT:
+				retVal = ((asDWORD (*)(void*, void*))func)(obj, *(void**)args);
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_PTR_BOOL:
+				retVal = ((bool (*)(void*, void*))func)(obj, *(void**)args);
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_PTR_FLOAT:
+			{
+				const float r = ((float (*)(void*, void*))func)(obj, *(void**)args);
+				memcpy(&retVal, &r, sizeof(r));
+				break;
+			}
+			case asSSystemFunctionInterface::NSC_OBJ_PTR_POINTER:
+				retVal = asQWORD(asPWORD(((void* (*)(void*, void*))func)(obj, *(void**)args)));
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_UINT_VOID:
+				((void (*)(void*, asDWORD))func)(obj, args[0]);
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_UINT_UINT:
+				retVal = ((asDWORD (*)(void*, asDWORD))func)(obj, args[0]);
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_UINT_BOOL:
+				retVal = ((bool (*)(void*, asDWORD))func)(obj, args[0]);
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_UINT_POINTER:
+				retVal = asQWORD(asPWORD(((void* (*)(void*, asDWORD))func)(obj, args[0])));
+				break;
+			case asSSystemFunctionInterface::NSC_CDECL_VOID:
+				((void (*)())func)();
+				break;
+			case asSSystemFunctionInterface::NSC_CDECL_UINT:
+				retVal = ((asDWORD (*)())func)();
+				break;
+			case asSSystemFunctionInterface::NSC_CDECL_BOOL:
+				retVal = ((bool (*)())func)();
+				break;
+			case asSSystemFunctionInterface::NSC_CDECL_FLOAT:
+			{
+				const float r = ((float (*)())func)();
+				memcpy(&retVal, &r, sizeof(r));
+				break;
+			}
+			case asSSystemFunctionInterface::NSC_CDECL_POINTER:
+				retVal = asQWORD(asPWORD(((void* (*)())func)()));
+				break;
+			case asSSystemFunctionInterface::NSC_CDECL_PTR_VOID:
+				((void (*)(void*))func)(*(void**)args);
+				break;
+			case asSSystemFunctionInterface::NSC_CDECL_PTR_UINT:
+				retVal = ((asDWORD (*)(void*))func)(*(void**)args);
+				break;
+			case asSSystemFunctionInterface::NSC_CDECL_PTR_BOOL:
+				retVal = ((bool (*)(void*))func)(*(void**)args);
+				break;
+			case asSSystemFunctionInterface::NSC_CDECL_PTR_FLOAT:
+			{
+				const float r = ((float (*)(void*))func)(*(void**)args);
+				memcpy(&retVal, &r, sizeof(r));
+				break;
+			}
+			case asSSystemFunctionInterface::NSC_CDECL_PTR_POINTER:
+				retVal = asQWORD(asPWORD(((void* (*)(void*))func)(*(void**)args)));
+				break;
+			case asSSystemFunctionInterface::NSC_CDECL_PTR2_BOOL:
+				retVal = ((bool (*)(void*, void*))func)(((void**)args)[0], ((void**)args)[1]);
+				break;
+			case asSSystemFunctionInterface::NSC_CDECL_PTR2_FLOAT:
+			{
+				const float r = ((float (*)(void*, void*))func)(((void**)args)[0], ((void**)args)[1]);
+				memcpy(&retVal, &r, sizeof(r));
+				break;
+			}
+			case asSSystemFunctionInterface::NSC_CDECL_PTR2_POINTER:
+				retVal = asQWORD(asPWORD(((void* (*)(void*, void*))func)(((void**)args)[0], ((void**)args)[1])));
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_UINT_PTR_VOID:
+				((void (*)(void*, asDWORD, void*))func)(obj, args[0], *(void**)(args + 1));
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_FLOAT2_VOID:
+				((void (*)(void*, float, float))func)(obj, ((float*)args)[0], ((float*)args)[1]);
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_UINT2_UINT:
+				retVal = ((asDWORD (*)(void*, asDWORD, asDWORD))func)(obj, args[0], args[1]);
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_UINT2_BOOL:
+				retVal = ((bool (*)(void*, asDWORD, asDWORD))func)(obj, args[0], args[1]);
+				break;
+			case asSSystemFunctionInterface::NSC_CDECL_FLOAT_FLOAT:
+			{
+				const float r = ((float (*)(float))func)(*(float*)args);
+				memcpy(&retVal, &r, sizeof(r));
+				break;
+			}
+			case asSSystemFunctionInterface::NSC_OBJ_FLOAT_FLOAT:
+			{
+				const float r = ((float (*)(void*, float))func)(obj, *(float*)args);
+				memcpy(&retVal, &r, sizeof(r));
+				break;
+			}
+			case asSSystemFunctionInterface::NSC_OBJ_FLOAT_BOOL:
+				retVal = ((bool (*)(void*, float))func)(obj, *(float*)args);
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_PTR2_VOID:
+				((void (*)(void*, void*, void*))func)(obj, ((void**)args)[0], ((void**)args)[1]);
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_PTR2_BOOL:
+				retVal = ((bool (*)(void*, void*, void*))func)(obj, ((void**)args)[0], ((void**)args)[1]);
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_PTR2_POINTER:
+				retVal = asQWORD(asPWORD(((void* (*)(void*, void*, void*))func)(obj, ((void**)args)[0], ((void**)args)[1])));
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_PTR_FLOAT_VOID:
+				((void (*)(void*, void*, float))func)(obj, *(void**)args, *(float*)(args + AS_PTR_SIZE));
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_PTR_UINT_VOID:
+				((void (*)(void*, void*, asDWORD))func)(obj, *(void**)args, args[AS_PTR_SIZE]);
+				break;
+			case asSSystemFunctionInterface::NSC_CDECL_PTR_UINT_POINTER:
+				retVal = asQWORD(asPWORD(((void* (*)(void*, asDWORD))func)(*(void**)args, args[AS_PTR_SIZE])));
+				break;
+			default:
+				asASSERT(false);
+			}
+		}
+#ifndef AS_NO_EXCEPTIONS
+		catch(...)
+		{
+			context->HandleAppException();
+		}
+#endif
+		context->m_callingSystemFunction = 0;
+		if( sysFunc->directRetDisposition == 1 )
+		{
+			if( sysFunc->hostReturnSize == 1 )
+				*(asDWORD*)&context->m_regs.valueRegister = (asDWORD)retVal;
+			else
+				context->m_regs.valueRegister = retVal;
+		}
+		else if( sysFunc->directRetDisposition == 2 )
+		{
+			void *returned = (void*)(asPWORD)retVal;
+			context->m_regs.objectRegister = engine->ResolveObjectReference(returned, descr->returnType.GetTypeInfo());
+			if( (sysFunc->returnAutoHandle || context->m_regs.objectRegister != returned) && context->m_regs.objectRegister )
+			{
+				asASSERT(!(descr->returnType.GetTypeInfo()->flags & asOBJ_NOCOUNT));
+				asSTypeBehaviour &retBeh = CastToObjectType(descr->returnType.GetTypeInfo())->beh;
+				if( retBeh.fastAddRef )
+					retBeh.fastAddRef(context->m_regs.objectRegister);
+				else
+					engine->CallObjectMethod(context->m_regs.objectRegister, retBeh.addref);
+			}
+		}
+		const asUINT cleanCount = sysFunc->cleanArgs.GetLength();
+		if( cleanCount )
+		{
+			asSSystemFunctionInterface::SClean *clean = sysFunc->cleanArgs.AddressOf();
+			for( asUINT n = 0; n < cleanCount; n++, clean++ )
+			{
+				void **addr = (void**)&args[clean->off];
+				if( *addr != 0 )
+				{
+					if( clean->ot->beh.fastRelease )
+						clean->ot->beh.fastRelease(*addr);
+					else
+						engine->CallObjectMethod(*addr, clean->ot->beh.release);
+					*addr = 0;
+				}
+			}
+		}
+		return popSize;
+	}
+#endif
 
 #ifndef RETURN_VALUE_MAX_SIZE
 	asQWORD retQW[2] = { 0 };
@@ -902,7 +1339,11 @@ int CallSystemFunction(int id, asCContext *context)
 			if ((sysFunc->returnAutoHandle || context->m_regs.objectRegister != returned) && context->m_regs.objectRegister)
 			{
 				asASSERT(!(descr->returnType.GetTypeInfo()->flags & asOBJ_NOCOUNT));
-				engine->CallObjectMethod(context->m_regs.objectRegister, CastToObjectType(descr->returnType.GetTypeInfo())->beh.addref);
+				asSTypeBehaviour &retBeh = CastToObjectType(descr->returnType.GetTypeInfo())->beh;
+				if (retBeh.fastAddRef)
+					retBeh.fastAddRef(context->m_regs.objectRegister);
+				else
+					engine->CallObjectMethod(context->m_regs.objectRegister, retBeh.addref);
 			}
 		}
 		else if (retPointer)
@@ -1035,7 +1476,10 @@ int CallSystemFunction(int id, asCContext *context)
 			{
 				if( *addr != 0 )
 				{
-					engine->CallObjectMethod(*addr, clean->ot->beh.release);
+					if( clean->ot->beh.fastRelease )
+						clean->ot->beh.fastRelease(*addr);
+					else
+						engine->CallObjectMethod(*addr, clean->ot->beh.release);
 					*addr = 0;
 				}
 			}

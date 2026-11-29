@@ -43,22 +43,71 @@
 #define AS_ATOMIC_H
 
 #include "as_config.h"
+#if !defined(AS_NO_THREADS) && !defined(AS_NO_ATOMIC)
+#include <atomic>
+#endif
 
 BEGIN_AS_NAMESPACE
 
 class asCAtomic
 {
 public:
-	asCAtomic();
+	asCAtomic() : value(0) {}
 
-	asDWORD get() const;
-	void    set(asDWORD val);
+	asDWORD get() const
+	{
+#if !defined(AS_NO_THREADS) && !defined(AS_NO_ATOMIC)
+		return reinterpret_cast<const std::atomic<asDWORD>*>(&value)->load(std::memory_order_relaxed);
+#else
+		return value;
+#endif
+	}
+
+	void set(asDWORD val)
+	{
+#if !defined(AS_NO_THREADS) && !defined(AS_NO_ATOMIC)
+		reinterpret_cast<std::atomic<asDWORD>*>(&value)->store(val, std::memory_order_relaxed);
+#else
+		value = val;
+#endif
+	}
 
 	// Increase and return new value
-	asDWORD atomicInc();
+	asDWORD atomicInc()
+	{
+#if !defined(AS_NO_THREADS) && !defined(AS_NO_ATOMIC)
+		return reinterpret_cast<std::atomic<asDWORD>*>(&value)->fetch_add(1, std::memory_order_relaxed) + 1;
+#else
+		return ++value;
+#endif
+	}
 
 	// Decrease and return new value
-	asDWORD atomicDec();
+	asDWORD atomicDec()
+	{
+#if !defined(AS_NO_THREADS) && !defined(AS_NO_ATOMIC)
+		return reinterpret_cast<std::atomic<asDWORD>*>(&value)->fetch_sub(1, std::memory_order_acq_rel) - 1;
+#else
+		return --value;
+#endif
+	}
+
+	bool tryDecIfGreaterThanOne()
+	{
+#if !defined(AS_NO_THREADS) && !defined(AS_NO_ATOMIC)
+		auto *a = reinterpret_cast<std::atomic<asDWORD>*>(&value);
+		asDWORD cur = a->load(std::memory_order_relaxed);
+		while( cur > 1 )
+		{
+			if( a->compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel, std::memory_order_relaxed) )
+				return true;
+		}
+		return false;
+#else
+		if( value > 1 ) { --value; return true; }
+		return false;
+#endif
+	}
 
 protected:
 	asDWORD value;

@@ -115,8 +115,57 @@ struct asSSystemFunctionInterface
 	EScalarCall          scalarCall;
 	bool                 directPointerMethod;
 	// Starsector：仅用于 ARM64 原生调用内部的寄存器签名分类；公共调用/所有权流程不变。
-	enum ENativeSimpleCall { NSC_NONE, NSC_UINT, NSC_BOOL, NSC_FLOAT, NSC_DOUBLE, NSC_POINTER, NSC_VOID_FLOAT, NSC_FLOAT_FUNCTION_FIVE };
+	enum ENativeSimpleCall
+	{
+		NSC_NONE,
+		NSC_VOID,
+		NSC_UINT,
+		NSC_BOOL,
+		NSC_FLOAT,
+		NSC_DOUBLE,
+		NSC_POINTER,
+		NSC_VOID_FLOAT,
+		NSC_FLOAT_FUNCTION_FIVE,
+		NSC_OBJ_PTR_VOID,
+		NSC_OBJ_PTR_UINT,
+		NSC_OBJ_PTR_BOOL,
+		NSC_OBJ_PTR_FLOAT,
+		NSC_OBJ_PTR_POINTER,
+		NSC_OBJ_UINT_VOID,
+		NSC_OBJ_UINT_UINT,
+		NSC_OBJ_UINT_BOOL,
+		NSC_OBJ_UINT_POINTER,
+		NSC_CDECL_VOID,
+		NSC_CDECL_UINT,
+		NSC_CDECL_BOOL,
+		NSC_CDECL_FLOAT,
+		NSC_CDECL_POINTER,
+		NSC_CDECL_PTR_VOID,
+		NSC_CDECL_PTR_UINT,
+		NSC_CDECL_PTR_BOOL,
+		NSC_CDECL_PTR_FLOAT,
+		NSC_CDECL_PTR_POINTER,
+		NSC_CDECL_PTR2_BOOL,
+		NSC_CDECL_PTR2_FLOAT,
+		NSC_CDECL_PTR2_POINTER,
+		NSC_OBJ_UINT_PTR_VOID,
+		NSC_OBJ_FLOAT2_VOID,
+		NSC_OBJ_UINT2_UINT,
+		NSC_OBJ_UINT2_BOOL,
+		NSC_CDECL_FLOAT_FLOAT,
+		NSC_OBJ_FLOAT_FLOAT,
+		NSC_OBJ_FLOAT_BOOL,
+		NSC_OBJ_PTR2_VOID,
+		NSC_OBJ_PTR2_BOOL,
+		NSC_OBJ_PTR2_POINTER,
+		NSC_OBJ_PTR_FLOAT_VOID,
+		NSC_OBJ_PTR_UINT_VOID,
+		NSC_CDECL_PTR_UINT_POINTER
+	};
 	ENativeSimpleCall    nativeSimpleCall;
+	bool                 directSimpleCall;
+	asBYTE               directRetDisposition;
+	asBYTE               genericFlags;
 
 	struct SClean
 	{
@@ -125,8 +174,9 @@ struct asSSystemFunctionInterface
 		short off;         // argument offset on the stack
 	};
 	asCArray<SClean>     cleanArgs;
-	// 固定 generic 签名各参数在 AS 栈上的双字偏移，不保存实参值或类型。
+	// 固定 generic 签名各参数在 AS 栈上的双字偏移与固定类型编号，不保存实参值。
 	asCArray<int>        genericArgOffsets;
+	asCArray<int>        genericArgFixedTypeIds;
 
 	asSSystemFunctionInterface()
 	{ 
@@ -155,10 +205,14 @@ struct asSSystemFunctionInterface
 		scalarCall          = SC_NONE;
 		directPointerMethod = false;
 		nativeSimpleCall    = NSC_NONE;
+		directSimpleCall    = false;
+		directRetDisposition = 0;
+		genericFlags        = 0;
 
 		paramAutoHandles.SetLength(0);
 		cleanArgs.SetLength(0);
 		genericArgOffsets.SetLength(0);
+		genericArgFixedTypeIds.SetLength(0);
 	}
 
 	asSSystemFunctionInterface &operator=(const asSSystemFunctionInterface &in)
@@ -178,9 +232,13 @@ struct asSSystemFunctionInterface
 		scalarCall          = in.scalarCall;
 		directPointerMethod = in.directPointerMethod;
 		nativeSimpleCall    = in.nativeSimpleCall;
+		directSimpleCall    = in.directSimpleCall;
+		directRetDisposition = in.directRetDisposition;
+		genericFlags        = in.genericFlags;
 
 		cleanArgs           = in.cleanArgs;
 		genericArgOffsets   = in.genericArgOffsets;
+		genericArgFixedTypeIds = in.genericArgFixedTypeIds;
 		paramAutoHandles    = in.paramAutoHandles;
 
 		return *this;

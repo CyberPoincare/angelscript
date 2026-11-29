@@ -201,6 +201,7 @@ void asCScriptFunction::MakeDelegate(asCScriptFunction *func, void *obj)
 	parameterTypes = func->parameterTypes;
 	returnType     = func->returnType;
 	inOutFlags     = func->inOutFlags;
+	cachedSpaceNeededForArgs = -1;
 
 	// The delegate doesn't own the parameters as it will only forward them to the real method
 	// so the exception handler must not clean up the parameters for the delegate
@@ -654,11 +655,17 @@ bool asCScriptFunction::IsProtected() const
 // internal
 int asCScriptFunction::GetSpaceNeededForArguments()
 {
+	const asUINT len = asUINT(parameterTypes.GetLength());
+	if( cachedSpaceNeededForArgs >= 0 && cachedSpaceParamLen == len )
+		return cachedSpaceNeededForArgs;
+
 	// We need to check the size for each type
 	int s = 0;
-	for( asUINT n = 0; n < parameterTypes.GetLength(); n++ )
+	for( asUINT n = 0; n < len; n++ )
 		s += parameterTypes[n].GetSizeOnStackDWords();
 
+	cachedSpaceParamLen = len;
+	cachedSpaceNeededForArgs = s;
 	return s;
 }
 
@@ -1745,10 +1752,13 @@ AS_API int asBindNativeByteCode(asIScriptFunction *function, asJITFunction body,
 	return asSUCCESS;
 }
 
+std::atomic<bool> g_anyNativeByteCodeExposed{false};
+
 // interface
 asDWORD *asCScriptFunction::GetByteCode(asUINT *length)
 {
 	if( scriptData == 0 ) return 0;
+	g_anyNativeByteCodeExposed.store(true, std::memory_order_release);
 	scriptData->nativeByteCodeExposed.store(true, std::memory_order_release);
 
 	if( length )

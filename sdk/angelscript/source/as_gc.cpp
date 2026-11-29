@@ -37,6 +37,7 @@
 
 
 #include <stdlib.h>
+#include <algorithm>
 
 #include "as_gc.h"
 #include "as_scriptengine.h"
@@ -45,16 +46,61 @@
 
 BEGIN_AS_NAMESPACE
 
+namespace
+{
+inline void GCAddRef(void *obj, asCObjectType *type)
+{
+	if( type->beh.fastAddRef )
+		type->beh.fastAddRef(obj);
+	else
+		type->engine->CallObjectMethod(obj, type->beh.addref);
+}
+
+inline void GCRelease(void *obj, asCObjectType *type)
+{
+	if( type->beh.fastRelease )
+		type->beh.fastRelease(obj);
+	else
+		type->engine->CallObjectMethod(obj, type->beh.release);
+}
+
+inline int GCGetRefCount(void *obj, asCObjectType *type)
+{
+	if( type->beh.fastGcGetRefCount )
+		return type->beh.fastGcGetRefCount(obj);
+	return type->engine->CallObjectMethodRetInt(obj, type->beh.gcGetRefCount);
+}
+
+inline void GCSetFlag(void *obj, asCObjectType *type)
+{
+	if( type->beh.fastGcSetFlag )
+		type->beh.fastGcSetFlag(obj);
+	else
+		type->engine->CallObjectMethod(obj, type->beh.gcSetFlag);
+}
+
+inline bool GCGetFlag(void *obj, asCObjectType *type)
+{
+	if( type->beh.fastGcGetFlag )
+		return type->beh.fastGcGetFlag(obj);
+	return type->engine->CallObjectMethodRetBool(obj, type->beh.gcGetFlag);
+}
+} // namespace
+
 asCGarbageCollector::asCGarbageCollector()
 {
 	engine          = 0;
 	detectState     = clearCounters_init;
 	destroyNewState = destroyGarbage_init;
 	destroyOldState = destroyGarbage_init;
+	destroyNewIdx   = 0;
+	destroyOldIdx   = 0;
 	numDestroyed    = 0;
 	numNewDestroyed = 0;
+	detectIdx       = 0;
 	numDetected     = 0;
 	numAdded        = 0;
+	gcMapCursorIdx  = 0;
 	isProcessing    = false;
 
 	seqAtSweepStart[0] = 0;
@@ -67,12 +113,6 @@ asCGarbageCollector::asCGarbageCollector()
 
 asCGarbageCollector::~asCGarbageCollector()
 {
-	// This local typedef is done to workaround a compiler error on
-	// MSVC6 when using the typedef declared in the class definition
-	typedef asSMapNode_t node_t;
-	for( asUINT n = 0; n < freeNodes.GetLength(); n++ )
-		asDELETE(freeNodes[n], node_t);
-	freeNodes.SetLength(0);
 }
 
 int asCGarbageCollector::AddScriptObjectToGC(void *obj, asCObjectType *objType)
@@ -83,7 +123,7 @@ int asCGarbageCollector::AddScriptObjectToGC(void *obj, asCObjectType *objType)
 		return asINVALID_ARG;
 	}
 
-	objType->engine->CallObjectMethod(obj, objType->beh.addref);
+	GCAddRef(obj, objType);
 	asSObjTypePair ot = {obj, objType, 0};
 
 	// Invoke the garbage collector to destroy a little garbage as new comes in
@@ -100,17 +140,12 @@ int asCGarbageCollector::AddScriptObjectToGC(void *obj, asCObjectType *objType)
 			{
 				isProcessing = true;
 
-				// TODO: The number of iterations should be dynamic, and increase 
-				//       if the number of objects in the garbage collector grows high
-
-				// Run one step of DetectGarbage
 				if( gcOldObjects.GetLength() )
 				{
 					IdentifyGarbageWithCyclicRefs();
 					DestroyOldGarbage();
 				}
 
-				// Run a few steps of DestroyGarbage
 				int iter = (int)gcNewObjects.GetLength();
 				if( iter > 10 ) iter = 10;
 				while( iter-- > 0 )
@@ -399,7 +434,7 @@ int asCGarbageCollector::DestroyNewGarbage()
 			if( ++destroyNewIdx < gcNewObjects.GetLength() )
 			{
 				asSObjTypePair gcObj = GetNewObjectAtIdx(destroyNewIdx);
-				if( gcObj.type->engine->CallObjectMethodRetInt(gcObj.obj, gcObj.type->beh.gcGetRefCount) == 1 )
+				if( GCGetRefCount(gcObj.obj, gcObj.type) == 1 )
 				{
 					// Release the object immediately
 
@@ -409,11 +444,11 @@ int asCGarbageCollector::DestroyNewGarbage()
 					if( gcObj.type->flags & asOBJ_SCRIPT_OBJECT )
 					{
 						// Script objects may actually be resurrected in the destructor
-						int refCount = ((asCScriptObject*)gcObj.obj)->Release();
+						int refCount = ((asCScriptObject*)gcObj.obj)->asCScriptObject::Release();
 						if( refCount > 0 ) addRef = true;
 					}
 					else
-						gcObj.type->engine->CallObjectMethod(gcObj.obj, gcObj.type->beh.release);
+						GCRelease(gcObj.obj, gcObj.type);
 
 					// Was the object really destroyed?
 					if( !addRef )
@@ -427,7 +462,7 @@ int asCGarbageCollector::DestroyNewGarbage()
 					{
 						// Since the object was resurrected in the
 						// destructor, we must add our reference again
-						gcObj.type->engine->CallObjectMethod(gcObj.obj, gcObj.type->beh.addref);
+						GCAddRef(gcObj.obj, gcObj.type);
 					}
 
 					destroyNewState = destroyGarbage_haveMore;
@@ -611,7 +646,7 @@ int asCGarbageCollector::DestroyOldGarbage()
 					RemoveOldObjectAtIdx(destroyOldIdx);
 					destroyOldIdx--;
 				}
-				else if( gcObj.type->engine->CallObjectMethodRetInt(gcObj.obj, gcObj.type->beh.gcGetRefCount) == 1 )
+				else if( GCGetRefCount(gcObj.obj, gcObj.type) == 1 )
 				{
 					// Release the object immediately
 
@@ -621,11 +656,11 @@ int asCGarbageCollector::DestroyOldGarbage()
 					if( gcObj.type->flags & asOBJ_SCRIPT_OBJECT )
 					{
 						// Script objects may actually be resurrected in the destructor
-						int refCount = ((asCScriptObject*)gcObj.obj)->Release();
+						int refCount = ((asCScriptObject*)gcObj.obj)->asCScriptObject::Release();
 						if( refCount > 0 ) addRef = true;
 					}
 					else
-						gcObj.type->engine->CallObjectMethod(gcObj.obj, gcObj.type->beh.release);
+						GCRelease(gcObj.obj, gcObj.type);
 
 					// Was the object really destroyed?
 					if( !addRef )
@@ -638,7 +673,7 @@ int asCGarbageCollector::DestroyOldGarbage()
 					{
 						// Since the object was resurrected in the
 						// destructor, we must add our reference again
-						gcObj.type->engine->CallObjectMethod(gcObj.obj, gcObj.type->beh.addref);
+						GCAddRef(gcObj.obj, gcObj.type);
 					}
 
 					destroyOldState = destroyGarbage_haveMore;
@@ -673,6 +708,68 @@ int asCGarbageCollector::DestroyOldGarbage()
 	UNREACHABLE_RETURN;
 }
 
+bool asCGarbageCollector::GCMapInsert(void *obj, int count, asCObjectType *type)
+{
+	asASSERT(isProcessing);
+
+	if( (gcMapEntries.size() + 1) * 2 > gcMapBuckets.size() )
+	{
+		std::size_t newCap = gcMapBuckets.empty() ? 256 : gcMapBuckets.size() * 2;
+		while( (gcMapEntries.size() + 1) * 2 > newCap )
+			newCap *= 2;
+		gcMapBuckets.assign(newCap, 0u);
+		const std::size_t mask = newCap - 1;
+		for( asUINT i = 0; i < static_cast<asUINT>(gcMapEntries.size()); ++i )
+		{
+			std::size_t slot = HashGCPtr(gcMapEntries[i].obj) & mask;
+			while( gcMapBuckets[slot] != 0 )
+				slot = (slot + 1) & mask;
+			gcMapBuckets[slot] = i + 1;
+		}
+	}
+
+	const std::size_t mask = gcMapBuckets.size() - 1;
+	std::size_t slot = HashGCPtr(obj) & mask;
+	while( gcMapBuckets[slot] != 0 )
+	{
+		GCMapEntry &existing = gcMapEntries[gcMapBuckets[slot] - 1];
+		if( existing.obj == obj )
+			return false;
+		slot = (slot + 1) & mask;
+	}
+	gcMapEntries.push_back({obj, count, type, false});
+	gcMapBuckets[slot] = static_cast<asUINT>(gcMapEntries.size());
+	return true;
+}
+
+asCGarbageCollector::GCMapEntry *asCGarbageCollector::GCMapFind(void *obj)
+{
+	asASSERT(isProcessing);
+
+	if( gcMapBuckets.empty() )
+		return 0;
+	const std::size_t mask = gcMapBuckets.size() - 1;
+	std::size_t slot = HashGCPtr(obj) & mask;
+	for(;;)
+	{
+		const asUINT stored = gcMapBuckets[slot];
+		if( stored == 0 )
+			return 0;
+		GCMapEntry &entry = gcMapEntries[stored - 1];
+		if( entry.obj == obj )
+			return &entry;
+		slot = (slot + 1) & mask;
+	}
+}
+
+void asCGarbageCollector::GCMapClear()
+{
+	asASSERT(isProcessing);
+
+	gcMapEntries.clear();
+	std::fill(gcMapBuckets.begin(), gcMapBuckets.end(), 0u);
+}
+
 int asCGarbageCollector::IdentifyGarbageWithCyclicRefs()
 {
 	// This function will only be called within the critical section gcCollecting
@@ -683,26 +780,24 @@ int asCGarbageCollector::IdentifyGarbageWithCyclicRefs()
 		switch( detectState )
 		{
 		case clearCounters_init:
+			gcMapCursorIdx = 0;
 			detectState = clearCounters_loop;
 		break;
 
 		case clearCounters_loop:
 		{
-			// Decrease reference counter for all objects removed from the map
-			asSMapNode<void*, asSIntTypePair> *cursor = 0;
-			gcMap.MoveFirst(&cursor);
-			if( cursor )
+			// Decrease reference counter for all objects remaining in the map
+			while( gcMapCursorIdx < static_cast<asUINT>(gcMapEntries.size()) && gcMapEntries[gcMapCursorIdx].alive )
+				gcMapCursorIdx++;
+			if( gcMapCursorIdx < static_cast<asUINT>(gcMapEntries.size()) )
 			{
-				void *obj = gcMap.GetKey(cursor);
-				asSIntTypePair it = gcMap.GetValue(cursor);
-
-				it.type->engine->CallObjectMethod(obj, it.type->beh.release);
-
-				ReturnNode(gcMap.Remove(cursor));
-
+				GCMapEntry &entry = gcMapEntries[gcMapCursorIdx++];
+				entry.alive = true;
+				GCRelease(entry.obj, entry.type);
 				return 1;
 			}
 
+			GCMapClear();
 			detectState = buildMap_init;
 		}
 		break;
@@ -714,17 +809,6 @@ int asCGarbageCollector::IdentifyGarbageWithCyclicRefs()
 
 		case buildMap_loop:
 		{
-			// Build a map of objects that will be checked, the map will
-			// hold the object pointer as key, and the gcCount and the
-			// object's type as value. As objects are added to the map the
-			// gcFlag must be set in the objects, so we can be verify if
-			// the object is accessed during the GC cycle.
-
-			// If an object is removed from the gcObjects list during the
-			// iteration of this step, it is possible that an object won't
-			// be used during the analyzing for cyclic references. This
-			// isn't a problem, as the next time the GC cycle starts the
-			// object will be verified.
 			if( detectIdx < gcOldObjects.GetLength() )
 			{
 				// Add the gc count for this object
@@ -732,20 +816,18 @@ int asCGarbageCollector::IdentifyGarbageWithCyclicRefs()
 	
 				int refCount = 0;
 				if( gcObj.type->beh.gcGetRefCount )
-					refCount = gcObj.type->engine->CallObjectMethodRetInt(gcObj.obj, gcObj.type->beh.gcGetRefCount);
+					refCount = GCGetRefCount(gcObj.obj, gcObj.type);
 
 				if( refCount > 1 )
 				{
-					asSIntTypePair it = {refCount-1, gcObj.type};
+					if( GCMapInsert(gcObj.obj, refCount - 1, gcObj.type) )
+					{
+						// Increment the object's reference counter when putting it in the map
+						GCAddRef(gcObj.obj, gcObj.type);
 
-					gcMap.Insert(GetNode(gcObj.obj, it));
-
-					// Increment the object's reference counter when putting it in the map
-					gcObj.type->engine->CallObjectMethod(gcObj.obj, gcObj.type->beh.addref);
-
-					// Mark the object so that we can
-					// see if it has changed since read
-					gcObj.type->engine->CallObjectMethod(gcObj.obj, gcObj.type->beh.gcSetFlag);
+						// Mark the object so that we can see if it has changed since read
+						GCSetFlag(gcObj.obj, gcObj.type);
+					}
 				}
 
 				detectIdx++; 
@@ -760,33 +842,19 @@ int asCGarbageCollector::IdentifyGarbageWithCyclicRefs()
 
 		case countReferences_init:
 		{
-			gcMap.MoveFirst(&gcMapCursor);
+			gcMapCursorIdx = 0;
 			detectState = countReferences_loop;
 		}
 		break;
 
 		case countReferences_loop:
 		{
-			// Call EnumReferences on all objects in the map to count the number
-			// of references reachable from between objects in the map. If all
-			// references for an object in the map is reachable from other objects
-			// in the map, then we know that no outside references are held for
-			// this object, thus it is a potential dead object in a circular reference.
-
-			// If the gcFlag is cleared for an object we consider the object alive
-			// and referenced from outside the GC, thus we don't enumerate its references.
-
-			// Any new objects created after this step in the GC cycle won't be
-			// in the map, and is thus automatically considered alive.
-			if( gcMapCursor )
+			if( gcMapCursorIdx < static_cast<asUINT>(gcMapEntries.size()) )
 			{
-				void *obj = gcMap.GetKey(gcMapCursor);
-				asCObjectType *type = gcMap.GetValue(gcMapCursor).type;
-				gcMap.MoveNext(&gcMapCursor, gcMapCursor);
-
-				if( type->engine->CallObjectMethodRetBool(obj, type->beh.gcGetFlag) )
+				const GCMapEntry entry = gcMapEntries[gcMapCursorIdx++];
+				if( GCGetFlag(entry.obj, entry.type) )
 				{
-					type->engine->CallObjectMethod(obj, type->engine, type->beh.gcEnumReferences);
+					entry.type->engine->CallObjectMethod(entry.obj, entry.type->engine, entry.type->beh.gcEnumReferences);
 				}
 
 				// Allow the application to work a little
@@ -799,7 +867,7 @@ int asCGarbageCollector::IdentifyGarbageWithCyclicRefs()
 
 		case detectGarbage_init:
 		{
-			gcMap.MoveFirst(&gcMapCursor);
+			gcMapCursorIdx = 0;
 			liveObjects.SetLength(0);
 			detectState = detectGarbage_loop1;
 		}
@@ -807,26 +875,15 @@ int asCGarbageCollector::IdentifyGarbageWithCyclicRefs()
 
 		case detectGarbage_loop1:
 		{
-			// All objects that are known not to be dead must be removed from the map,
-			// along with all objects they reference. What remains in the map after
-			// this pass is sure to be dead objects in circular references.
-
-			// An object is considered alive if its gcFlag is cleared, or all the
-			// references were not found in the map.
-
-			// Add all alive objects from the map to the liveObjects array
-			if( gcMapCursor )
+			while( gcMapCursorIdx < static_cast<asUINT>(gcMapEntries.size()) && gcMapEntries[gcMapCursorIdx].alive )
+				gcMapCursorIdx++;
+			if( gcMapCursorIdx < static_cast<asUINT>(gcMapEntries.size()) )
 			{
-				asSMapNode<void*, asSIntTypePair> *cursor = gcMapCursor;
-				gcMap.MoveNext(&gcMapCursor, gcMapCursor);
-
-				void *obj = gcMap.GetKey(cursor);
-				asSIntTypePair it = gcMap.GetValue(cursor);
-
-				bool gcFlag = it.type->engine->CallObjectMethodRetBool(obj, it.type->beh.gcGetFlag);
-				if( !gcFlag || it.i > 0 )
+				const GCMapEntry &entry = gcMapEntries[gcMapCursorIdx++];
+				bool gcFlag = GCGetFlag(entry.obj, entry.type);
+				if( !gcFlag || entry.count > 0 )
 				{
-					liveObjects.PushLast(obj);
+					liveObjects.PushLast(entry.obj);
 				}
 
 				// Allow the application to work a little
@@ -839,24 +896,17 @@ int asCGarbageCollector::IdentifyGarbageWithCyclicRefs()
 
 		case detectGarbage_loop2:
 		{
-			// In this step we are actually removing the alive objects from the map.
-			// As the object is removed, all the objects it references are added to the
-			// liveObjects list, by calling EnumReferences. Only objects still in the map
-			// will be added to the liveObjects list.
 			if( liveObjects.GetLength() )
 			{
 				void *gcObj = liveObjects.PopLast();
-				asCObjectType *type = 0;
-
-				// Remove the object from the map to mark it as alive
-				asSMapNode<void*, asSIntTypePair> *cursor = 0;
-				if( gcMap.MoveTo(&cursor, gcObj) )
+				GCMapEntry *entry = GCMapFind(gcObj);
+				if( entry && !entry->alive )
 				{
-					type = gcMap.GetValue(cursor).type;
-					ReturnNode(gcMap.Remove(cursor));
+					asCObjectType *type = entry->type;
+					entry->alive = true;
 
 					// We need to decrease the reference count again as we remove the object from the map
-					type->engine->CallObjectMethod(gcObj, type->beh.release);
+					GCRelease(gcObj, type);
 
 					// Enumerate all the object's references so that they too can be marked as alive
 					type->engine->CallObjectMethod(gcObj, type->engine, type->beh.gcEnumReferences);
@@ -871,28 +921,25 @@ int asCGarbageCollector::IdentifyGarbageWithCyclicRefs()
 		break;
 
 		case verifyUnmarked_init:
-			gcMap.MoveFirst(&gcMapCursor);
+			gcMapCursorIdx = 0;
 			detectState = verifyUnmarked_loop;
 			break;
 
 		case verifyUnmarked_loop:
 		{
-			// In this step we must make sure that none of the objects still in the map
-			// has been touched by the application. If they have then we must run the
-			// detectGarbage loop once more.
-			if( gcMapCursor )
+			while( gcMapCursorIdx < static_cast<asUINT>(gcMapEntries.size()) && gcMapEntries[gcMapCursorIdx].alive )
+				gcMapCursorIdx++;
+			if( gcMapCursorIdx < static_cast<asUINT>(gcMapEntries.size()) )
 			{
-				void *gcObj = gcMap.GetKey(gcMapCursor);
-				asCObjectType *type = gcMap.GetValue(gcMapCursor).type;
-
-				bool gcFlag = type->engine->CallObjectMethodRetBool(gcObj, type->beh.gcGetFlag);
+				const GCMapEntry &entry = gcMapEntries[gcMapCursorIdx];
+				bool gcFlag = GCGetFlag(entry.obj, entry.type);
 				if( !gcFlag )
 				{
 					// The unmarked object was touched, rerun the detectGarbage loop
 					detectState = detectGarbage_init;
 				}
 				else
-					gcMap.MoveNext(&gcMapCursor, gcMapCursor);
+					gcMapCursorIdx++;
 
 				// Allow the application to work a little
 				return 1;
@@ -908,26 +955,18 @@ int asCGarbageCollector::IdentifyGarbageWithCyclicRefs()
 
 		case breakCircles_init:
 		{
-			gcMap.MoveFirst(&gcMapCursor);
+			gcMapCursorIdx = 0;
+			while( gcMapCursorIdx < static_cast<asUINT>(gcMapEntries.size()) && gcMapEntries[gcMapCursorIdx].alive )
+				gcMapCursorIdx++;
 			detectState = breakCircles_loop;
 
-			// If the application has requested a callback for detected circular references,
-			// then make that callback now for all the objects in the list. This step is not
-			// done in incremental steps as it is only meant for debugging purposes and thus
-			// doesn't require interactivity
-			if (gcMapCursor && circularRefDetectCallbackFunc)
+			if (gcMapCursorIdx < static_cast<asUINT>(gcMapEntries.size()) && circularRefDetectCallbackFunc)
 			{
-				while (gcMapCursor)
+				for (asUINT i = gcMapCursorIdx; i < static_cast<asUINT>(gcMapEntries.size()); ++i)
 				{
-					void *gcObj = gcMap.GetKey(gcMapCursor);
-					asCObjectType *type = gcMap.GetValue(gcMapCursor).type;
-					circularRefDetectCallbackFunc(type, gcObj, circularRefDetectCallbackParam);
-
-					gcMap.MoveNext(&gcMapCursor, gcMapCursor);
+					if (!gcMapEntries[i].alive)
+						circularRefDetectCallbackFunc(gcMapEntries[i].type, gcMapEntries[i].obj, circularRefDetectCallbackParam);
 				}
-
-				// Reset iterator
-				gcMap.MoveFirst(&gcMapCursor);
 			}
 		}
 		break;
@@ -935,26 +974,17 @@ int asCGarbageCollector::IdentifyGarbageWithCyclicRefs()
 		case breakCircles_loop:
 		case breakCircles_haveGarbage:
 		{
-			// All objects in the map are now known to be dead objects
-			// kept alive through circular references. To be able to free
-			// these objects we need to force the breaking of the circle
-			// by having the objects release their references.
-			if( gcMapCursor )
+			while( gcMapCursorIdx < static_cast<asUINT>(gcMapEntries.size()) && gcMapEntries[gcMapCursorIdx].alive )
+				gcMapCursorIdx++;
+			if( gcMapCursorIdx < static_cast<asUINT>(gcMapEntries.size()) )
 			{
 				numDetected++;
-				void *gcObj = gcMap.GetKey(gcMapCursor);
-				asCObjectType *type = gcMap.GetValue(gcMapCursor).type;
-				if( type->flags & asOBJ_SCRIPT_OBJECT )
+				const GCMapEntry entry = gcMapEntries[gcMapCursorIdx++];
+				if( entry.type->flags & asOBJ_SCRIPT_OBJECT )
 				{
-					// For script objects we must call the class destructor before
-					// releasing the references, otherwise the destructor may not
-					// be able to perform the necessary clean-up as the handles will 
-					// be null.
-					reinterpret_cast<asCScriptObject*>(gcObj)->CallDestructor();
+					reinterpret_cast<asCScriptObject*>(entry.obj)->CallDestructor();
 				}
-				type->engine->CallObjectMethod(gcObj, type->engine, type->beh.gcReleaseAllReferences);
-
-				gcMap.MoveNext(&gcMapCursor, gcMapCursor);
+				entry.type->engine->CallObjectMethod(entry.obj, entry.type->engine, entry.type->beh.gcReleaseAllReferences);
 
 				detectState = breakCircles_haveGarbage;
 
@@ -985,37 +1015,6 @@ int asCGarbageCollector::IdentifyGarbageWithCyclicRefs()
 	UNREACHABLE_RETURN;
 }
 
-asCGarbageCollector::asSMapNode_t *asCGarbageCollector::GetNode(void *obj, asSIntTypePair it)
-{
-	// This function will only be called within the critical section gcCollecting
-	asASSERT(isProcessing);
-
-	asSMapNode_t *node;
-	if( freeNodes.GetLength() )
-		node = freeNodes.PopLast();
-	else
-	{
-		node = asNEW(asSMapNode_t);
-		if( !node )
-		{
-			// Out of memory
-			return 0;
-		}
-	}
-	
-	node->Init(obj, it);
-	return node;
-}
-
-void asCGarbageCollector::ReturnNode(asSMapNode_t *node)
-{
-	// This function will only be called within the critical section gcCollecting
-	asASSERT(isProcessing);
-
-	if( node )
-		freeNodes.PushLast(node);
-}
-
 void asCGarbageCollector::SetObjectAlias(void *alias, void *object)
 {
 	// 与对象列表共用原短临界区；两张表都不持有对象或类型。
@@ -1037,6 +1036,7 @@ void asCGarbageCollector::SetObjectAlias(void *alias, void *object)
 #endif
 				{
 					objectAliases[alias] = object;
+					objectAliasCount.store(objectAliases.size(), std::memory_order_release);
 				}
 #ifndef AS_NO_EXCEPTIONS
 				catch(...)
@@ -1074,12 +1074,14 @@ void asCGarbageCollector::RemoveObjectAlias(void *alias)
 	for( auto it = range.first; it != range.second; ++it )
 		if( it->second == alias ) { aliasesByObject.erase(it); break; }
 	objectAliases.erase(found);
+	objectAliasCount.store(objectAliases.size(), std::memory_order_release);
 }
 
 void asCGarbageCollector::RemoveObjectAliases(void *object)
 {
 	// 与原扫描同时覆盖“别名地址就是该对象”及“目标是该对象”两种情况。
 	// 节点已释放，只比较地址；不改变实际节点释放与 GC 游标的推进顺序。
+	if( objectAliasCount.load(std::memory_order_acquire) == 0 ) return;
 	RemoveObjectAlias(object);
 	auto range = aliasesByObject.equal_range(object);
 	for( auto it = range.first; it != range.second; )
@@ -1087,35 +1089,35 @@ void asCGarbageCollector::RemoveObjectAliases(void *object)
 		objectAliases.erase(it->second);
 		it = aliasesByObject.erase(it);
 	}
+	objectAliasCount.store(objectAliases.size(), std::memory_order_release);
 }
 
 void asCGarbageCollector::GCEnumCallback(void *reference)
 {
 	// This function will only be called within the critical section gcCollecting
 	asASSERT(isProcessing);
+	if( !reference ) return;
 	// AS 字段、dictionaryValue、ref 和数组均可保存接口地址；计数与标记统一归实际节点。
-	ENTERCRITICALSECTION(gcCritical);
-	auto alias = objectAliases.find(reference);
-	if( alias != objectAliases.end() ) reference = alias->second;
-	LEAVECRITICALSECTION(gcCritical);
+	if( objectAliasCount.load(std::memory_order_acquire) != 0 )
+	{
+		ENTERCRITICALSECTION(gcCritical);
+		auto alias = objectAliases.find(reference);
+		if( alias != objectAliases.end() ) reference = alias->second;
+		LEAVECRITICALSECTION(gcCritical);
+	}
 
 	if( detectState == countReferences_loop )
 	{
-		// Find the reference in the map
-		asSMapNode<void*, asSIntTypePair> *cursor = 0;
-		if( gcMap.MoveTo(&cursor, reference) )
+		if( GCMapEntry *entry = GCMapFind(reference) )
 		{
-			// Decrease the counter in the map for the reference
-			gcMap.GetValue(cursor).i--;
+			entry->count--;
 		}
 	}
 	else if( detectState == detectGarbage_loop2 )
 	{
-		// Find the reference in the map
-		asSMapNode<void*, asSIntTypePair> *cursor = 0;
-		if( gcMap.MoveTo(&cursor, reference) )
+		GCMapEntry *entry = GCMapFind(reference);
+		if( entry && !entry->alive )
 		{
-			// Add the object to the list of objects to mark as alive
 			liveObjects.PushLast(reference);
 		}
 	}

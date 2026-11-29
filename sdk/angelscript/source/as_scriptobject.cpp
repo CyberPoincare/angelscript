@@ -592,28 +592,27 @@ asIScriptEngine *asCScriptObject::GetEngine() const
 	return objType->engine;
 }
 
-int asCScriptObject::AddRef() const
+void asCScriptObject::ReportResurrectingObject() const
 {
-	// Warn in case the application tries to increase the refCount after it has reached zero.
-	// This may happen for example if the application calls a method on the class while it is
-	// being destroyed. The application shouldn't do this because it may cause application
-	// crashes if members that have already been destroyed are accessed accidentally.
-	if( hasRefCountReachedZero )
+	if( objType && objType->engine )
 	{
-		if( objType && objType->engine )
-		{
-			asCString msg;
-			msg.Format(TXT_RESURRECTING_SCRIPTOBJECT_s, objType->name.AddressOf());
-			objType->engine->WriteMessage("", 0, 0, asMSGTYPE_ERROR, msg.AddressOf());
-		}
+		asCString msg;
+		msg.Format(TXT_RESURRECTING_SCRIPTOBJECT_s, objType->name.AddressOf());
+		objType->engine->WriteMessage("", 0, 0, asMSGTYPE_ERROR, msg.AddressOf());
 	}
-
-	// Increase counter and clear flag set by GC
-	gcFlag = false;
-	return refCount.atomicInc();
 }
 
-int asCScriptObject::Release() const
+int asCScriptObject::ReleaseZeroAfterDec() const
+{
+	if( !hasRefCountReachedZero )
+	{
+		hasRefCountReachedZero = true;
+		const_cast<asCScriptObject*>(this)->Destruct();
+	}
+	return 0;
+}
+
+int asCScriptObject::ReleaseSlow() const
 {
 	// Clear the flag set by the GC
 	gcFlag = false;
@@ -643,21 +642,7 @@ int asCScriptObject::Release() const
 	// Now do the actual releasing
 	int r = refCount.atomicDec();
 	if( r == 0 )
-	{
-		// Flag this object as being destroyed so the application
-		// can be warned if the code attempts to resurrect the object
-		// during the destructor. This also avoids a recursive call
-		// to the destructor which would crash the application if it
-		// really does resurrect the object.
-		if( !hasRefCountReachedZero )
-		{
-			hasRefCountReachedZero = true;
-
-			// This cast is OK since we are the last reference
-			const_cast<asCScriptObject*>(this)->Destruct();
-		}
-		return 0;
-	}
+		return ReleaseZeroAfterDec();
 
 	return r;
 }

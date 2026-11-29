@@ -42,11 +42,12 @@
 
 #include "as_config.h"
 #include "as_array.h"
-#include "as_map.h"
 #include "as_thread.h"
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 BEGIN_AS_NAMESPACE
 
@@ -81,8 +82,13 @@ public:
 
 protected:
 	struct asSObjTypePair {void *obj; asCObjectType *type; asUINT seqNbr;};
-	struct asSIntTypePair {int i; asCObjectType *type;};
-	typedef asSMapNode<void*, asSIntTypePair> asSMapNode_t;
+	struct GCMapEntry
+	{
+		void *obj;
+		int count;
+		asCObjectType *type;
+		bool alive;
+	};
 
 	enum egcDestroyState
 	{
@@ -128,13 +134,15 @@ protected:
 	// This array temporarily holds references to objects known to be live objects
 	asCArray<void*>                    liveObjects;
 
-	// This map holds objects currently being searched for cyclic references, it also holds a 
-	// counter that gives the number of references to the object that the GC can't reach
-	asCMap<void*, asSIntTypePair>      gcMap;
+	// Starsector：使用连续数组与开放寻址桶表替代红黑树节点池，保持增量状态机语义并消除指针追逐。
+	std::vector<GCMapEntry>            gcMapEntries;
+	std::vector<asUINT>                gcMapBuckets;
 	// 仅转换接口地址，不持有对象；实际节点退出共享 GC 图时删除所有对应别名。
 	std::unordered_map<void*, void*>   objectAliases;
 	// 反向索引也只保存地址；回收节点时只处理该节点的接口别名。
 	std::unordered_multimap<void*, void*> aliasesByObject;
+	// Starsector：在 gcCritical 内同步维护别名计数，空表时免除逐边枚举锁。
+	std::atomic<std::size_t>           objectAliasCount{0};
 
 	// State variables
 	egcDestroyState                    destroyNewState;
@@ -149,13 +157,16 @@ protected:
 	asUINT                             numAdded;
 	std::atomic<asUINT>                idleExecutions{0};
 	asUINT                             seqAtSweepStart[3];
-	asSMapNode_t                      *gcMapCursor;
+	asUINT                             gcMapCursorIdx;
 	bool                               isProcessing;
 
-	// We'll keep a pool of nodes to avoid allocating memory all the time
-	asSMapNode_t            *GetNode(void *obj, asSIntTypePair it);
-	void                     ReturnNode(asSMapNode_t *node);
-	asCArray<asSMapNode_t*>  freeNodes;
+	static std::size_t HashGCPtr(void *ptr)
+	{
+		return static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(ptr) * 11400714819323198485ULL) >> 32);
+	}
+	bool        GCMapInsert(void *obj, int count, asCObjectType *type);
+	GCMapEntry *GCMapFind(void *obj);
+	void        GCMapClear();
 	// GC 回调可释放最后一个运行时；本次遍历退出后才允许卸载它的类型。
 	asCArray<asCScriptEngine*> deferredShutdowns;
 

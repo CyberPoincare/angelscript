@@ -38,47 +38,6 @@
 
 BEGIN_AS_NAMESPACE
 
-asCAtomic::asCAtomic()
-{
-	value = 0;
-}
-
-asDWORD asCAtomic::get() const
-{
-	// A very high ref count is highly unlikely. It most likely a problem with
-	// memory that has been overwritten or is being accessed after it was deleted.
-	asASSERT(value < 1000000);
-
-	return value;
-}
-
-void asCAtomic::set(asDWORD val)
-{
-	// A very high ref count is highly unlikely. It most likely a problem with
-	// memory that has been overwritten or is being accessed after it was deleted.
-	asASSERT(value < 1000000);
-
-	value = val;
-}
-
-asDWORD asCAtomic::atomicInc()
-{
-	// A very high ref count is highly unlikely. It most likely a problem with
-	// memory that has been overwritten or is being accessed after it was deleted.
-	asASSERT(value < 1000000);
-
-	return asAtomicInc((int&)value);
-}
-
-asDWORD asCAtomic::atomicDec()
-{
-	// A very high ref count is highly unlikely. It most likely a problem with
-	// memory that has been overwritten or is being accessed after it was deleted.
-	asASSERT(value < 1000000);
-
-	return asAtomicDec((int&)value);
-}
-
 //
 // The following code implements the atomicInc and atomicDec on different platforms
 //
@@ -175,11 +134,11 @@ BEGIN_AS_NAMESPACE
 
 int asAtomicInc(int &value)
 {
-	return std::atomic_fetch_add((std::atomic<int>*)&value, 1) + 1;
+	return reinterpret_cast<std::atomic<int>*>(&value)->fetch_add(1, std::memory_order_relaxed) + 1;
 }
 int asAtomicDec(int &value)
 {
-	return std::atomic_fetch_sub((std::atomic<int>*)&value, 1) - 1;
+	return reinterpret_cast<std::atomic<int>*>(&value)->fetch_sub(1, std::memory_order_acq_rel) - 1;
 }
 
 #else
