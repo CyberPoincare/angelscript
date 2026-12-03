@@ -1017,6 +1017,24 @@ int asCGarbageCollector::IdentifyGarbageWithCyclicRefs()
 
 void asCGarbageCollector::SetObjectAlias(void *alias, void *object)
 {
+	struct CachedObjectAlias
+	{
+		const asCGarbageCollector *gc;
+		void *alias;
+		void *object;
+		std::uint64_t epoch;
+	};
+	thread_local CachedObjectAlias tlAliasCache[256]{};
+	const auto cacheIndex = ((reinterpret_cast<std::uintptr_t>(alias) >> 4U) ^
+	                         (reinterpret_cast<std::uintptr_t>(object) >> 4U)) & 255U;
+	if( object && alias != object )
+	{
+		const std::uint64_t epoch = objectAliasRemovalEpoch.load(std::memory_order_acquire);
+		const CachedObjectAlias &cached = tlAliasCache[cacheIndex];
+		if( cached.gc == this && cached.alias == alias && cached.object == object && cached.epoch == epoch )
+			return;
+	}
+
 	// 与对象列表共用原短临界区；两张表都不持有对象或类型。
 	ENTERCRITICALSECTION(gcCritical);
 #ifndef AS_NO_EXCEPTIONS
@@ -1050,8 +1068,10 @@ void asCGarbageCollector::SetObjectAlias(void *alias, void *object)
 					auto range = aliasesByObject.equal_range(oldObject);
 					for( auto it = range.first; it != range.second; ++it )
 						if( it->second == alias ) { aliasesByObject.erase(it); break; }
+					objectAliasRemovalEpoch.fetch_add(1, std::memory_order_release);
 				}
 			}
+			tlAliasCache[cacheIndex] = {this, alias, object, objectAliasRemovalEpoch.load(std::memory_order_relaxed)};
 		}
 		else RemoveObjectAlias(alias);
 	}
@@ -1075,6 +1095,7 @@ void asCGarbageCollector::RemoveObjectAlias(void *alias)
 		if( it->second == alias ) { aliasesByObject.erase(it); break; }
 	objectAliases.erase(found);
 	objectAliasCount.store(objectAliases.size(), std::memory_order_release);
+	objectAliasRemovalEpoch.fetch_add(1, std::memory_order_release);
 }
 
 void asCGarbageCollector::RemoveObjectAliases(void *object)
@@ -1084,12 +1105,18 @@ void asCGarbageCollector::RemoveObjectAliases(void *object)
 	if( objectAliasCount.load(std::memory_order_acquire) == 0 ) return;
 	RemoveObjectAlias(object);
 	auto range = aliasesByObject.equal_range(object);
+	bool erasedAny = false;
 	for( auto it = range.first; it != range.second; )
 	{
 		objectAliases.erase(it->second);
 		it = aliasesByObject.erase(it);
+		erasedAny = true;
 	}
-	objectAliasCount.store(objectAliases.size(), std::memory_order_release);
+	if( erasedAny )
+	{
+		objectAliasCount.store(objectAliases.size(), std::memory_order_release);
+		objectAliasRemovalEpoch.fetch_add(1, std::memory_order_release);
+	}
 }
 
 void asCGarbageCollector::GCEnumCallback(void *reference)

@@ -143,6 +143,8 @@ protected:
 	std::unordered_multimap<void*, void*> aliasesByObject;
 	// Starsector：在 gcCritical 内同步维护别名计数，空表时免除逐边枚举锁。
 	std::atomic<std::size_t>           objectAliasCount{0};
+	// Starsector：仅在别名被移除或改绑时递增，供线程局部已登记别名快速判重免锁返回。
+	std::atomic<std::uint64_t>         objectAliasRemovalEpoch{1};
 
 	// State variables
 	egcDestroyState                    destroyNewState;

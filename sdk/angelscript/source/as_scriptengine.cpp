@@ -2779,8 +2779,9 @@ int asCScriptEngine::RegisterBehaviourToObjectType(asCObjectType *objectType, as
 		else if( objectType == &functionBehaviours )
 			beh->fastAddRef = &ScriptFunctionFastAddRef;
 #if !defined(AS_MAX_PORTABILITY)
-		else if( internal.callConv == ICC_THISCALL && !internal.auxiliary &&
-		         internal.compositeOffset == 0 && !internal.isCompositeIndirect && internal.baseOffset == 0 )
+		// Starsector：零附加实参的 ICC_CDECL_OBJLAST / ICC_CDECL_OBJFIRST 与 void(*)(void*) ABI 完全一致，同走直接函数指针快路。
+		else if( (internal.callConv == ICC_THISCALL || internal.callConv == ICC_CDECL_OBJLAST || internal.callConv == ICC_CDECL_OBJFIRST) &&
+		         !internal.auxiliary && internal.compositeOffset == 0 && !internal.isCompositeIndirect && internal.baseOffset == 0 )
 			beh->fastAddRef = reinterpret_cast<void (*)(void*)>(internal.func);
 #endif
 	}
@@ -2812,8 +2813,8 @@ int asCScriptEngine::RegisterBehaviourToObjectType(asCObjectType *objectType, as
 		else if( objectType == &functionBehaviours )
 			beh->fastRelease = &ScriptFunctionFastRelease;
 #if !defined(AS_MAX_PORTABILITY)
-		else if( internal.callConv == ICC_THISCALL && !internal.auxiliary &&
-		         internal.compositeOffset == 0 && !internal.isCompositeIndirect && internal.baseOffset == 0 )
+		else if( (internal.callConv == ICC_THISCALL || internal.callConv == ICC_CDECL_OBJLAST || internal.callConv == ICC_CDECL_OBJFIRST) &&
+		         !internal.auxiliary && internal.compositeOffset == 0 && !internal.isCompositeIndirect && internal.baseOffset == 0 )
 			beh->fastRelease = reinterpret_cast<void (*)(void*)>(internal.func);
 #endif
 	}
@@ -2889,8 +2890,8 @@ int asCScriptEngine::RegisterBehaviourToObjectType(asCObjectType *objectType, as
 			else if( objectType == &functionBehaviours )
 				beh->fastGcGetRefCount = &ScriptFunctionFastGetRefCount;
 #if !defined(AS_MAX_PORTABILITY)
-			else if( internal.callConv == ICC_THISCALL && !internal.auxiliary &&
-			         internal.compositeOffset == 0 && !internal.isCompositeIndirect && internal.baseOffset == 0 )
+			else if( (internal.callConv == ICC_THISCALL || internal.callConv == ICC_CDECL_OBJLAST || internal.callConv == ICC_CDECL_OBJFIRST) &&
+			         !internal.auxiliary && internal.compositeOffset == 0 && !internal.isCompositeIndirect && internal.baseOffset == 0 )
 				beh->fastGcGetRefCount = reinterpret_cast<int (*)(void*)>(internal.func);
 #endif
 		}
@@ -2902,8 +2903,8 @@ int asCScriptEngine::RegisterBehaviourToObjectType(asCObjectType *objectType, as
 			else if( objectType == &functionBehaviours )
 				beh->fastGcSetFlag = &ScriptFunctionFastSetFlag;
 #if !defined(AS_MAX_PORTABILITY)
-			else if( internal.callConv == ICC_THISCALL && !internal.auxiliary &&
-			         internal.compositeOffset == 0 && !internal.isCompositeIndirect && internal.baseOffset == 0 )
+			else if( (internal.callConv == ICC_THISCALL || internal.callConv == ICC_CDECL_OBJLAST || internal.callConv == ICC_CDECL_OBJFIRST) &&
+			         !internal.auxiliary && internal.compositeOffset == 0 && !internal.isCompositeIndirect && internal.baseOffset == 0 )
 				beh->fastGcSetFlag = reinterpret_cast<void (*)(void*)>(internal.func);
 #endif
 		}
@@ -2915,8 +2916,8 @@ int asCScriptEngine::RegisterBehaviourToObjectType(asCObjectType *objectType, as
 			else if( objectType == &functionBehaviours )
 				beh->fastGcGetFlag = &ScriptFunctionFastGetFlag;
 #if !defined(AS_MAX_PORTABILITY)
-			else if( internal.callConv == ICC_THISCALL && !internal.auxiliary &&
-			         internal.compositeOffset == 0 && !internal.isCompositeIndirect && internal.baseOffset == 0 )
+			else if( (internal.callConv == ICC_THISCALL || internal.callConv == ICC_CDECL_OBJLAST || internal.callConv == ICC_CDECL_OBJFIRST) &&
+			         !internal.auxiliary && internal.compositeOffset == 0 && !internal.isCompositeIndirect && internal.baseOffset == 0 )
 				beh->fastGcGetFlag = reinterpret_cast<bool (*)(void*)>(internal.func);
 #endif
 		}
@@ -5831,6 +5832,31 @@ int asCScriptEngine::RefCastObject(void *obj, asITypeInfo *fromType, asITypeInfo
 	asCScriptFunction *universalCastFunc = 0;
 	asCObjectType *from = CastToObjectType(reinterpret_cast< asCTypeInfo*>(fromType));
 	if( from == 0 ) return asINVALID_ARG;
+	// Starsector：按 (engine, fromType, toType, implicitOnly) 缓存已解析的具体 opImplCast/opCast 槽位，避免高频迭代转型逐槽比较字符串。
+	struct CachedRefCastMethod
+	{
+		const asCScriptEngine *engine;
+		const asITypeInfo *fromType;
+		const asITypeInfo *toType;
+		bool useOnlyImplicitCast;
+		int funcId;
+		const asCScriptFunction *func;
+	};
+	thread_local CachedRefCastMethod tlRefCastCache[256]{};
+	const auto refCastSlotIdx = ((reinterpret_cast<std::uintptr_t>(fromType) >> 4U) ^
+	                             (reinterpret_cast<std::uintptr_t>(toType) >> 3U) ^
+	                             static_cast<std::uintptr_t>(useOnlyImplicitCast)) & 255U;
+	CachedRefCastMethod &cachedCast = tlRefCastCache[refCastSlotIdx];
+	if( cachedCast.engine == this && cachedCast.fromType == fromType && cachedCast.toType == toType &&
+	    cachedCast.useOnlyImplicitCast == useOnlyImplicitCast && cachedCast.func != 0 &&
+	    cachedCast.funcId >= 0 && static_cast<asUINT>(cachedCast.funcId) < scriptFunctions.GetLength() &&
+	    scriptFunctions[cachedCast.funcId] == cachedCast.func )
+	{
+		*newPtr = CallObjectMethodRetPtr(obj, cachedCast.funcId);
+		if( cachedCast.func->sysFuncIntf->returnAutoHandle )
+			AddRefScriptObject(*newPtr, toType);
+		return asSUCCESS;
+	}
 	for( asUINT n = 0; n < from->refCastMethodSlots.GetLength(); n++ )
 	{
 		asCScriptFunction *func = scriptFunctions[from->methods[from->refCastMethodSlots[n]]];
@@ -5839,6 +5865,7 @@ int asCScriptEngine::RefCastObject(void *obj, asITypeInfo *fromType, asITypeInfo
 		{
 			if( func->returnType.GetTypeInfo() == toType )
 			{
+				cachedCast = {this, fromType, toType, useOnlyImplicitCast, func->id, func};
 				*newPtr = CallObjectMethodRetPtr(obj, func->id);
 				// The ref cast behaviour returns a handle with incremented
 				// ref counter, so there is no need to call AddRef explicitly
