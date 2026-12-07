@@ -834,6 +834,9 @@ public:
 	// Exception handling
 	virtual int SetTranslateAppExceptionCallback(const asSFuncPtr &callback, void *param, int callConv) = 0;
 
+	// Starsector：登记 Java 接口提供的空 void 默认方法，保留脚本类的显式覆盖。
+	virtual int RegisterInterfaceMethodWithEmptyDefault(const char *intf, const char *declaration) = 0;
+
 protected:
 	virtual ~asIScriptEngine() {}
 };

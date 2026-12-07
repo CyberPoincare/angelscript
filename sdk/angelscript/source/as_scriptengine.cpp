@@ -1955,6 +1955,16 @@ int asCScriptEngine::RegisterInterface(const char *name)
 // interface
 int asCScriptEngine::RegisterInterfaceMethod(const char *intf, const char *declaration)
 {
+	return RegisterInterfaceMethodInternal(intf, declaration, false);
+}
+
+int asCScriptEngine::RegisterInterfaceMethodWithEmptyDefault(const char *intf, const char *declaration)
+{
+	return RegisterInterfaceMethodInternal(intf, declaration, true);
+}
+
+int asCScriptEngine::RegisterInterfaceMethodInternal(const char *intf, const char *declaration, bool emptyDefault)
+{
 	const std::lock_guard<std::recursive_mutex> metadataLock(gcMetadataMutex);
 	// Verify that the correct config group is set.
 	if( currentGroup->FindType(intf) == 0 )
@@ -1974,7 +1984,8 @@ int asCScriptEngine::RegisterInterfaceMethod(const char *intf, const char *decla
 	func->objectType->AddRefInternal();
 
 	r = bld.ParseFunctionDeclaration(func->objectType, declaration, func, false);
-	if( r < 0 )
+	func->hasEmptyInterfaceDefault = emptyDefault;
+	if( r < 0 || (emptyDefault && func->returnType.GetTokenType() != ttVoid) )
 	{
 		func->funcType = asFUNC_DUMMY;
 		asDELETE(func,asCScriptFunction);

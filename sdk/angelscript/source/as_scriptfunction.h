@@ -401,6 +401,7 @@ public:
 
 	// Stub functions and delegates don't own the object and parameters
 	bool                         dontCleanUpOnException;
+	bool                         hasEmptyInterfaceDefault = false;
 
 	// Used by asFUNC_VIRTUAL
 	int                          vfTableIdx;

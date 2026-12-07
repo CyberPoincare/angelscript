@@ -3644,6 +3644,26 @@ void asCBuilder::CompileClasses(asUINT numTempl)
 
 		if( !decl->isExistingShared )
 		{
+			// Starsector：继承和 mixin 处理完毕后，仅为缺少实现的 Java 空默认方法编译普通类方法。
+			// 参数释放、虚调用、派生覆盖和字节码装载均走原有编译器路径。
+			for( asUINT m = 0; m < ot->interfaces.GetLength(); ++m )
+			{
+				asCObjectType *intf = ot->interfaces[m];
+				for( asUINT j = 0; j < intf->methods.GetLength(); ++j )
+				{
+					asCScriptFunction *method = GetFunctionDescription(intf->methods[j]);
+					if( !method->hasEmptyInterfaceDefault || DoesMethodExist(ot, method->id) ) continue;
+					asCString source = method->GetDeclarationStr(false, true, true) + " {}";
+					asCScriptCode *file = FindOrAddCode(intf->GetName(), source.AddressOf(), source.GetLength());
+					if( !file ) { WriteError("Out of memory", decl->script, decl->node); return; }
+					asCParser parser(this);
+					if( parser.ParseScript(file) < 0 ) return;
+					asCScriptNode *node = parser.GetScriptNode()->firstChild;
+					node->DisconnectParent();
+					RegisterScriptFunctionFromNode(node, file, ot, false, false, intf->nameSpace, false, false, decl);
+				}
+			}
+
 			// Move this class' methods into the virtual function table
 			for( asUINT m = 0; m < ot->methods.GetLength(); m++ )
 			{
