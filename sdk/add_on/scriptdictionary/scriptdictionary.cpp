@@ -315,12 +315,21 @@ const CScriptDictValue *CScriptDictionary::operator[](const dictKey_t &key) cons
 
 void CScriptDictionary::Set(const dictKey_t &key, void *value, int typeId)
 {
+	// 项目定制：跨 VM 共享 customData 字典时，按实际写入方 VM 更新值槽所属引擎。
+	asIScriptContext *ctx = asGetActiveContext();
+	asIScriptEngine *callerEngine = (ctx && ctx->GetEngine()) ? ctx->GetEngine() : engine;
+
 	dictMap_t::iterator it;
 	it = dict.find(key);
 	if (it == dict.end())
 	{
-		it = dict.insert(dictMap_t::value_type(key, CScriptDictValue(engine))).first;
+		it = dict.insert(dictMap_t::value_type(key, CScriptDictValue(callerEngine))).first;
 		iterGuard++;
+	}
+	else if (it->second.m_engine != callerEngine)
+	{
+		it->second.FreeValue();
+		it->second.m_engine = callerEngine;
 	}
 
 	it->second.Set(value, typeId);
@@ -429,10 +438,32 @@ void CScriptDictionary::DeleteAll()
 	iterGuard++;
 }
 
+void CScriptDictionary::ReleaseValuesForEngine(asIScriptEngine *targetEngine)
+{
+	if (!targetEngine) return;
+	for (dictMap_t::iterator it = dict.begin(); it != dict.end(); )
+	{
+		if (it->second.m_engine == targetEngine && (it->second.m_typeId & asTYPEID_MASK_OBJECT))
+		{
+			it->second.FreeValue();
+			it = dict.erase(it);
+			iterGuard++;
+		}
+		else
+		{
+			++it;
+		}
+	}
+}
+
 CScriptArray* CScriptDictionary::GetKeys() const
 {
+	// 项目定制：跨 VM 共享字典时按调用方当前 VM 构造 array<string>。
+	asIScriptContext *ctx = asGetActiveContext();
+	asIScriptEngine *targetEngine = (ctx && ctx->GetEngine()) ? ctx->GetEngine() : engine;
 	// Retrieve the object type for the array<string> from the cache
-	SDictionaryCache *cache = reinterpret_cast<SDictionaryCache*>(engine->GetUserData(DICTIONARY_CACHE));
+	SDictionaryCache *cache = reinterpret_cast<SDictionaryCache*>(targetEngine->GetUserData(DICTIONARY_CACHE));
+	if (!cache) cache = reinterpret_cast<SDictionaryCache*>(engine->GetUserData(DICTIONARY_CACHE));
 	asITypeInfo *ti = cache->arrayType;
 
 	// Create the array object
@@ -783,14 +814,12 @@ void CScriptDictValue::ReleaseReferences(asIScriptEngine*)
 
 void CScriptDictValue::EnumReferences(asIScriptEngine *inEngine)
 {
-	assert(inEngine == m_engine);
-
-	// If we're holding a reference, we'll notify the garbage collector of it
-	if (m_valueObj)
+	// 项目定制：跨 VM 共享字典的值槽可能由另一 VM 写入，仅在所属引擎匹配时枚举 TypeInfo。
+	if (m_valueObj && (inEngine == m_engine || (m_typeId & asTYPEID_OBJHANDLE)))
 		inEngine->GCEnumCallback(m_valueObj);
 
 	// The object type itself is also garbage collected
-	if (m_typeId)
+	if (m_typeId && inEngine == m_engine)
 		inEngine->GCEnumCallback(inEngine->GetTypeInfoById(m_typeId));
 }
 
@@ -837,7 +866,12 @@ void CScriptDictValue::Set(CScriptDictValue &value)
 		m_typeId = 0;
 		return;
 	}
-	assert(m_engine == value.m_engine);
+	if( m_engine != value.m_engine )
+	{
+		// 项目定制：允许跨 VM 共享字典值赋值，按源值所属引擎重置槽位。
+		FreeValue();
+		m_engine = value.m_engine;
+	}
 	if( value.m_sharedJavaString )
 	{
 		// 先保住原 String 再退休旧槽，析构回调不能使输入悬空。
@@ -880,6 +914,10 @@ void CScriptDictValue::Set(const double &value)
 
 bool CScriptDictValue::Get(void *value, int typeId) const
 {
+	// 项目定制：跨 VM 共享 customData 字典时，允许调用方 VM 读取由另一 VM 写入的基本值、原生值类型（如 string）或原生引用句柄。
+	asIScriptContext *ctx = asGetActiveContext();
+	asIScriptEngine *callerEngine = (ctx && ctx->GetEngine()) ? ctx->GetEngine() : m_engine;
+
 	// Return the value
 	if( typeId & asTYPEID_OBJHANDLE )
 	{
@@ -891,27 +929,62 @@ bool CScriptDictValue::Get(void *value, int typeId) const
 			if( (m_typeId & asTYPEID_HANDLETOCONST) && !(typeId & asTYPEID_HANDLETOCONST) )
 				return false;
 
-			// RefCastObject will increment the refcount if successful
-			m_engine->RefCastObject(m_valueObj, m_engine->GetTypeInfoById(m_typeId), m_engine->GetTypeInfoById(typeId), reinterpret_cast<void**>(value));
-
-			return true;
+			if( callerEngine == m_engine )
+			{
+				// RefCastObject will increment the refcount if successful
+				m_engine->RefCastObject(m_valueObj, m_engine->GetTypeInfoById(m_typeId), m_engine->GetTypeInfoById(typeId), reinterpret_cast<void**>(value));
+				return true;
+			}
+			asITypeInfo *storedType = m_engine ? m_engine->GetTypeInfoById(m_typeId) : 0;
+			asITypeInfo *wantedType = callerEngine ? callerEngine->GetTypeInfoById(typeId) : 0;
+			if( storedType && wantedType && !(storedType->GetFlags() & asOBJ_SCRIPT_OBJECT) && !(wantedType->GetFlags() & asOBJ_SCRIPT_OBJECT) )
+			{
+				std::string decl;
+				if( const char *ns = wantedType->GetNamespace(); ns && *ns )
+				{
+					decl = ns;
+					decl += "::";
+				}
+				decl += wantedType->GetName();
+				asITypeInfo *mappedWanted = m_engine->GetTypeInfoByDecl(decl.c_str());
+				if( mappedWanted )
+				{
+					m_engine->RefCastObject(m_valueObj, storedType, mappedWanted, reinterpret_cast<void**>(value));
+					return true;
+				}
+			}
+			return false;
 		}
 	}
 	else if( typeId & asTYPEID_MASK_OBJECT )
 	{
-		// Verify that the copy can be made
-		bool isCompatible = false;
-
-		// Allow a handle to be value assigned if the wanted type is not a handle
-		if( (m_typeId & ~(asTYPEID_OBJHANDLE | asTYPEID_HANDLETOCONST) ) == typeId && m_valueObj != 0 )
-			isCompatible = true;
-
-		// Copy the object into the given reference
-		if( isCompatible )
+		if( callerEngine == m_engine )
 		{
-			m_engine->AssignScriptObject(value, m_valueObj, m_engine->GetTypeInfoById(typeId));
+			// Verify that the copy can be made
+			bool isCompatible = false;
 
-			return true;
+			// Allow a handle to be value assigned if the wanted type is not a handle
+			if( (m_typeId & ~(asTYPEID_OBJHANDLE | asTYPEID_HANDLETOCONST) ) == typeId && m_valueObj != 0 )
+				isCompatible = true;
+
+			// Copy the object into the given reference
+			if( isCompatible )
+			{
+				m_engine->AssignScriptObject(value, m_valueObj, m_engine->GetTypeInfoById(typeId));
+
+				return true;
+			}
+		}
+		else if( m_valueObj != 0 && (m_typeId & asTYPEID_MASK_OBJECT) )
+		{
+			asITypeInfo *storedType = m_engine ? m_engine->GetTypeInfoById(m_typeId) : 0;
+			asITypeInfo *wantedType = callerEngine ? callerEngine->GetTypeInfoById(typeId) : 0;
+			if( storedType && wantedType && !(storedType->GetFlags() & asOBJ_SCRIPT_OBJECT) && !(wantedType->GetFlags() & asOBJ_SCRIPT_OBJECT)
+			    && strcmp(storedType->GetName(), wantedType->GetName()) == 0 )
+			{
+				callerEngine->AssignScriptObject(value, m_valueObj, wantedType);
+				return true;
+			}
 		}
 	}
 	else

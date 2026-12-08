@@ -192,6 +192,10 @@ public:
 	// Deletes all keys
 	void DeleteAll();
 
+	// 项目定制：跨 VM 共享 customData 字典时，查询字典所属引擎并在某 VM 关闭时释放仅属该 VM 的值槽。
+	asIScriptEngine *GetEngine() const { return engine; }
+	void ReleaseValuesForEngine(asIScriptEngine *targetEngine);
+
 	// Get an array of all keys
 	CScriptArray *GetKeys() const;
 

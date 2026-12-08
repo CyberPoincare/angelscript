@@ -2005,10 +2005,32 @@ int asCScriptEngine::RegisterInterfaceMethodInternal(const char *intf, const cha
 	AddScriptFunction(func);
 
 	// The index into the interface's vftable chunk should be
-	// its index in the methods array.
-	func->vfTableIdx = int(func->objectType->methods.GetLength());
+	// its index among methods explicitly declared on this interface.
+	// Starsector 定制：若先调用了 RegisterInterfaceBase 再登记自身方法，
+	// 须将自身方法插在所有继承方法之前，保持 asCBuilder 对 vfTableIdx == j 的虚表块布局约定。
+	asUINT ownCount = 0;
+	for( asUINT m = 0; m < func->objectType->methods.GetLength(); ++m )
+	{
+		if( scriptFunctions[func->objectType->methods[m]]->objectType == func->objectType )
+			++ownCount;
+	}
+	func->vfTableIdx = int(ownCount);
 
 	func->objectType->AppendMethod(func->id, func->name);
+	const asUINT lastIdx = func->objectType->methods.GetLength() - 1;
+	if( ownCount < lastIdx )
+	{
+		for( asUINT m = lastIdx; m > ownCount; --m )
+			func->objectType->methods[m] = func->objectType->methods[m - 1];
+		func->objectType->methods[ownCount] = func->id;
+		for( asUINT s = 0; s < func->objectType->refCastMethodSlots.GetLength(); ++s )
+		{
+			if( func->objectType->refCastMethodSlots[s] == lastIdx )
+				func->objectType->refCastMethodSlots[s] = ownCount;
+			else if( func->objectType->refCastMethodSlots[s] >= ownCount )
+				++func->objectType->refCastMethodSlots[s];
+		}
+	}
 
 	func->ComputeSignatureId();
 
