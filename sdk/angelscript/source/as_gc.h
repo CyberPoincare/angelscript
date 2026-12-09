@@ -62,8 +62,10 @@ public:
 
 	int    GarbageCollect(asDWORD flags, asUINT iterations);
 	void   GetStatistics(asUINT *currentSize, asUINT *totalDestroyed, asUINT *totalDetected, asUINT *newObjects, asUINT *totalNewDestroyed) const;
+	// Starsector 定制：热路径内联只读对象总数，免除 GetStatistics 跨 TU 调用。
+	asUINT GetCurrentObjectCountFast() const { return (asUINT)(gcNewObjects.GetLength() + gcOldObjects.GetLength()); }
 	// Java 桥的同一对象图由多个引擎共用，未增长的脚本调用按图累计后台扫描机会。
-	bool   DueForSharedIdleStep() { return (idleExecutions.fetch_add(1, std::memory_order_relaxed) & 31u) == 0; }
+	bool   DueForSharedIdleStep() { return (idleExecutions.fetch_add(1, std::memory_order_relaxed) & 255u) == 0; }
 	void   GCEnumCallback(void *reference);
 	void   SetObjectAlias(void *alias, void *object);
 	int    AddScriptObjectToGC(void *obj, asCObjectType *objType);
@@ -158,6 +160,7 @@ protected:
 	asUINT                             numDetected;
 	asUINT                             numAdded;
 	std::atomic<asUINT>                idleExecutions{0};
+	std::atomic<asUINT>                addStepCounter{0};
 	asUINT                             seqAtSweepStart[3];
 	asUINT                             gcMapCursorIdx;
 	bool                               isProcessing;

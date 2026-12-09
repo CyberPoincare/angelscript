@@ -63,6 +63,7 @@ struct asSTypeBehaviour
 		release = 0; 
 		fastAddRef = 0;
 		fastRelease = 0;
+		fastTryRelease = 0;
 		gcGetRefCount = 0; 
 		gcSetFlag = 0; 
 		gcGetFlag = 0; 
@@ -86,6 +87,8 @@ struct asSTypeBehaviour
 	int release;
 	void (*fastAddRef)(void*);
 	void (*fastRelease)(void*);
+	// Starsector 定制：仅在引用计数 > 1 且成功原子减 1 并清 GC 标志时返回 true（无析构、无重入、无异常）。
+	bool (*fastTryRelease)(void*);
 	int templateCallback;
 
 	// GC behaviours
@@ -169,6 +172,34 @@ public:
 	asSTypeBehaviour beh;
 	// 原生载体只在宿主交接边界解析；VM 和容器保存实际对象地址。
 	void *(*referenceResolver)(void *) = 0;
+
+	// Starsector 定制：类型级高频插件方法直查槽（32 槽），无锁无 TLS。
+	static const int kHotPluginMethodSlotCount = 32;
+	struct HotPluginMethodSlot
+	{
+		std::atomic<const char *> canonicalDecl{0};
+		asCScriptFunction        *method = 0;
+		asUINT                    methodCount = 0;
+		asBYTE                    flags = 0; // bit0: isNoOpVoid, bits1-2: TrivialBoolKind (0..3), bit3: hasTrivialDictValue
+		short                     fieldOffset = -1;
+	};
+	mutable HotPluginMethodSlot hotPluginMethods[kHotPluginMethodSlotCount];
+	// Starsector 定制：脚本类对目标接口/基类强转结果的 4 槽无锁直查缓存（(baseTarget<<2)|(match?3:1)）。
+	static const int kCastTargetCacheCount = 4;
+	mutable std::atomic<asQWORD> castTargetCache[kCastTargetCacheCount]{};
+	void ClearHotPluginMethods() const
+	{
+		for( int i = 0; i < kHotPluginMethodSlotCount; ++i )
+		{
+			hotPluginMethods[i].canonicalDecl.store(0, std::memory_order_release);
+			hotPluginMethods[i].method = 0;
+			hotPluginMethods[i].methodCount = 0;
+			hotPluginMethods[i].flags = 0;
+			hotPluginMethods[i].fieldOffset = -1;
+		}
+		for( int i = 0; i < kCastTargetCacheCount; ++i )
+			castTargetCache[i].store(0, std::memory_order_relaxed);
+	}
 
 	// Used for template types
 	asCArray<asCDataType> templateSubTypes;   // increases refCount for typeinfo held in datatype

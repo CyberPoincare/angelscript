@@ -408,6 +408,12 @@ public:
 
 	// Used by asFUNC_SYSTEM
 	asSSystemFunctionInterface  *sysFuncIntf;
+	// Starsector 定制：缓存 nativeEntries[0]!=0 且未暴露可写字节码时的直调入口及热路径元数据（同缓存行，省去追指 scriptData）。
+	asJITFunction                fastEntry0 = 0;
+	asDWORD                     *fastByteCode = 0;
+	int                          fastStackNeeded = 0;
+	asDWORD                      fastVariableSpace = 0;
+	asUINT                       fastHeapLocalCount = 0;
 };
 
 const char * const DELEGATE_FACTORY = "$dlgte";
@@ -423,6 +429,18 @@ inline bool IsNativeByteCodeExposed(const asCScriptFunction::ScriptFunctionData 
 	return g_anyNativeByteCodeExposed.load(std::memory_order_relaxed) &&
 	       data->nativeByteCodeExposed.load(std::memory_order_acquire);
 #endif
+}
+inline bool IsCurrentNativeByteCodeExposed(const asCScriptFunction *fn)
+{
+#if defined(__GNUC__) || defined(__clang__)
+	if( __builtin_expect(!g_anyNativeByteCodeExposed.load(std::memory_order_relaxed), 1) )
+		return false;
+#else
+	if( !g_anyNativeByteCodeExposed.load(std::memory_order_relaxed) )
+		return false;
+#endif
+	return fn != 0 && fn->scriptData != 0 &&
+	       fn->scriptData->nativeByteCodeExposed.load(std::memory_order_acquire);
 }
 
 END_AS_NAMESPACE

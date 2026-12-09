@@ -22,6 +22,9 @@ using namespace std;
 // The string factory doesn't need to keep a specific order in the
 // cache, so the unordered_map is faster than the ordinary map
 #include <unordered_map>  // std::unordered_map
+#include <unordered_set>
+#include <atomic>
+#include <cstdint>
 BEGIN_AS_NAMESPACE
 typedef unordered_map<string, int> map_t;
 END_AS_NAMESPACE
@@ -55,7 +58,16 @@ public:
 		if (it != stringCache.end())
 			it->second++;
 		else
+		{
 			it = stringCache.insert(map_t::value_type(str, 1)).first;
+			const void *addr = reinterpret_cast<const void*>(&it->first);
+			constantAddresses.insert(addr);
+			const std::uintptr_t uaddr = reinterpret_cast<std::uintptr_t>(addr);
+			const std::uintptr_t curMin = minConstantAddress.load(std::memory_order_relaxed);
+			if (uaddr < curMin) minConstantAddress.store(uaddr, std::memory_order_relaxed);
+			const std::uintptr_t curMax = maxConstantAddress.load(std::memory_order_relaxed);
+			if (uaddr > curMax) maxConstantAddress.store(uaddr, std::memory_order_relaxed);
+		}
 
 		asReleaseExclusiveLock();
 		
@@ -80,12 +92,31 @@ public:
 		{
 			it->second--;
 			if (it->second == 0)
+			{
+				constantAddresses.erase(reinterpret_cast<const void*>(&it->first));
 				stringCache.erase(it);
+				eraseVersion.fetch_add(1, std::memory_order_release);
+			}
 		}
 		
 		asReleaseExclusiveLock();
 		
 		return ret;
+	}
+
+	bool IsConstantAddress(const void *ptr, std::uint64_t *outEraseVersion) const
+	{
+		const std::uint64_t ver = eraseVersion.load(std::memory_order_acquire);
+		if (outEraseVersion) *outEraseVersion = ver;
+		const std::uintptr_t uaddr = reinterpret_cast<std::uintptr_t>(ptr);
+		if (uaddr < minConstantAddress.load(std::memory_order_relaxed) ||
+		    uaddr > maxConstantAddress.load(std::memory_order_relaxed))
+			return false;
+		asAcquireSharedLock();
+		const bool found = constantAddresses.find(ptr) != constantAddresses.end();
+		if (outEraseVersion) *outEraseVersion = eraseVersion.load(std::memory_order_relaxed);
+		asReleaseSharedLock();
+		return found;
 	}
 
 	int  GetRawStringData(const void *str, char *data, asUINT *length) const
@@ -104,9 +135,21 @@ public:
 
 	// THe access to the string cache is protected with the common mutex provided by AngelScript
 	map_t stringCache;
+	// Starsector 定制：按常量地址区间与哈希集合快速判定，避免非字面量 string 触发拷贝与 map 插删。
+	std::unordered_set<const void*> constantAddresses;
+	std::atomic<std::uintptr_t> minConstantAddress{ ~static_cast<std::uintptr_t>(0) };
+	std::atomic<std::uintptr_t> maxConstantAddress{ 0 };
+	std::atomic<std::uint64_t> eraseVersion{ 1 };
 };
 
 static CStdStringFactory *stringFactory = 0;
+
+bool asCheckStdStringConstant(asIStringFactory *factory, const void *ptr, std::uint64_t *outEraseVersion)
+{
+	if (factory == 0 || factory != stringFactory || ptr == 0)
+		return false;
+	return stringFactory->IsConstantAddress(ptr, outEraseVersion);
+}
 
 // TODO: Make this public so the application can also use the string 
 //       factory and share the string constants if so desired, or to
@@ -396,7 +439,7 @@ static int StringRegexFind(const string& rex, asUINT start, asUINT& outLengthOfM
 	// https://www.regular-expressions.info/stdregex.html
 	// 
 	//  std::wregex pattern(L"[[:alpha:]]+");
-	//  bool result = std::regex_match(std::wstring(L"abcd�fg"), pattern);
+	//  bool result = std::regex_match(std::wstring(L"abcdéfg"), pattern);
 	//
 	// The solution from stack overflow doesn't work with MSVC
 	// https://stackoverflow.com/questions/11254232/do-c11-regular-expressions-work-with-utf-8-strings
@@ -404,7 +447,7 @@ static int StringRegexFind(const string& rex, asUINT start, asUINT& outLengthOfM
 	//  std::locale old;
 	//  std::locale::global(std::locale("en_US.UTF-8"));
 	//  std::regex pattern("[[:alpha:]]+", std::regex_constants::extended);
-	//  bool result = std::regex_match(std::string(u8"abcd�fg"), pattern);
+	//  bool result = std::regex_match(std::string(u8"abcdéfg"), pattern);
 	//
 	// I've tried setting the manifest to use utf8 code page but it also doesn't work with MSVC
 	// https://learn.microsoft.com/en-us/windows/apps/design/globalizing/use-utf8-code-page

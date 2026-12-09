@@ -86,7 +86,11 @@ public:
 	asDWORD atomicDec()
 	{
 #if !defined(AS_NO_THREADS) && !defined(AS_NO_ATOMIC)
-		return reinterpret_cast<std::atomic<asDWORD>*>(&value)->fetch_sub(1, std::memory_order_acq_rel) - 1;
+		// Starsector 定制：非零递减只需 release 释放先前读写；仅当归零准备销毁前执行 acquire 栅栏。
+		const asDWORD remaining = reinterpret_cast<std::atomic<asDWORD>*>(&value)->fetch_sub(1, std::memory_order_release) - 1;
+		if( remaining == 0 )
+			std::atomic_thread_fence(std::memory_order_acquire);
+		return remaining;
 #else
 		return --value;
 #endif
@@ -99,7 +103,8 @@ public:
 		asDWORD cur = a->load(std::memory_order_relaxed);
 		while( cur > 1 )
 		{
-			if( a->compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel, std::memory_order_relaxed) )
+			// Starsector 定制：计数 > 1 时绝不销毁对象，只需 release，省去 ARM64 全屏障 casal。
+			if( a->compare_exchange_weak(cur, cur - 1, std::memory_order_release, std::memory_order_relaxed) )
 				return true;
 		}
 		return false;

@@ -48,8 +48,8 @@ class asCScriptFunction;
 
 class asCGeneric : public asIScriptGeneric
 {
-	int GetArgOffset(asUINT arg) const;
 public:
+	int GetArgOffset(asUINT arg) const;
 //------------------------------
 // asIScriptGeneric
 //------------------------------

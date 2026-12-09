@@ -722,7 +722,8 @@ CScriptDictValue::CScriptDictValue(CScriptDictValue &&other) noexcept
 
 CScriptDictValue::~CScriptDictValue()
 {
-	FreeValue();
+	if( m_typeId != 0 || m_objectIdentity != nullptr )
+		FreeValue();
 }
 
 CScriptDictValue &CScriptDictValue::operator=(const CScriptDictValue &other)
@@ -732,7 +733,8 @@ CScriptDictValue &CScriptDictValue::operator=(const CScriptDictValue &other)
 
 	if( other.m_typeId == 0 )
 	{
-		FreeValue();
+		if( m_typeId != 0 || m_objectIdentity != nullptr )
+			FreeValue();
 		m_valueObj = 0;
 		m_engine   = other.m_engine;
 		m_typeId   = 0;
@@ -741,7 +743,8 @@ CScriptDictValue &CScriptDictValue::operator=(const CScriptDictValue &other)
 
 	if( m_engine != other.m_engine )
 	{
-		FreeValue();
+		if( m_typeId != 0 || m_objectIdentity != nullptr )
+			FreeValue();
 		m_engine = other.m_engine;
 	}
 	Set(const_cast<CScriptDictValue&>(other));
@@ -754,7 +757,8 @@ CScriptDictValue &CScriptDictValue::operator=(CScriptDictValue &&other) noexcept
 	if( this == &other )
 		return *this;
 
-	FreeValue();
+	if( m_typeId != 0 || m_objectIdentity != nullptr )
+		FreeValue();
 	m_objectIdentity = std::move(other.m_objectIdentity);
 	if( other.m_typeId & asTYPEID_MASK_OBJECT )
 		m_valueObj = other.m_valueObj;
@@ -783,13 +787,19 @@ void CScriptDictValue::FreeValue()
 		m_sharedJavaString = false;
 		return;
 	}
-	m_objectIdentity.reset();
+	if( m_objectIdentity != nullptr )
+		m_objectIdentity.reset();
 	// If it is a handle or a ref counted object, call release
 	if( m_typeId & asTYPEID_MASK_OBJECT )
 	{
 		// Let the engine release the object
-		if( !m_borrowedObjectHandle )
-			m_engine->ReleaseScriptObject(m_valueObj, m_engine->GetTypeInfoById(m_typeId));
+		if( !m_borrowedObjectHandle && m_valueObj != 0 )
+		{
+			if( (m_typeId & (asTYPEID_OBJHANDLE | asTYPEID_SCRIPTOBJECT)) == (asTYPEID_OBJHANDLE | asTYPEID_SCRIPTOBJECT) )
+				static_cast<asIScriptObject*>(m_valueObj)->Release();
+			else
+				m_engine->ReleaseScriptObject(m_valueObj, m_engine->GetTypeInfoById(m_typeId));
+		}
 		m_valueObj = 0;
 		m_typeId = 0;
 	}
@@ -825,14 +835,35 @@ void CScriptDictValue::EnumReferences(asIScriptEngine *inEngine)
 
 void CScriptDictValue::Set(void *value, int typeId)
 {
-	FreeValue();
+	if( m_typeId != 0 || m_objectIdentity != nullptr )
+		FreeValue();
+
+	if( m_engine == 0 )
+	{
+		if( asIScriptContext *ctx = asGetActiveContext() )
+			m_engine = ctx->GetEngine();
+	}
 
 	m_typeId = typeId;
 	if( typeId & asTYPEID_OBJHANDLE )
 	{
 		// We're receiving a reference to the handle, so we need to dereference it
-		m_valueObj = m_engine->ResolveObjectReference(*(void**)value, m_engine->GetTypeInfoById(typeId));
-		m_engine->AddRefScriptObject(m_valueObj, m_engine->GetTypeInfoById(typeId));
+		void *ptr = *(void**)value;
+		if( ptr == 0 )
+		{
+			m_valueObj = 0;
+		}
+		else if( (typeId & asTYPEID_SCRIPTOBJECT) != 0 )
+		{
+			m_valueObj = ptr;
+			static_cast<asIScriptObject*>(ptr)->AddRef();
+		}
+		else
+		{
+			asITypeInfo *ti = m_engine->GetTypeInfoById(typeId);
+			m_valueObj = m_engine->ResolveObjectReference(ptr, ti);
+			m_engine->AddRefScriptObject(m_valueObj, ti);
+		}
 	}
 	else if( typeId & asTYPEID_MASK_OBJECT )
 	{
@@ -861,7 +892,8 @@ void CScriptDictValue::Set(CScriptDictValue &value)
 	// 空值没有脚本类型或引用，不能因跨宿主空值赋值触发 engine 断言。
 	if( value.m_typeId == 0 )
 	{
-		FreeValue();
+		if( m_typeId != 0 || m_objectIdentity != nullptr )
+			FreeValue();
 		m_valueObj = 0;
 		m_typeId = 0;
 		return;
@@ -869,18 +901,21 @@ void CScriptDictValue::Set(CScriptDictValue &value)
 	if( m_engine != value.m_engine )
 	{
 		// 项目定制：允许跨 VM 共享字典值赋值，按源值所属引擎重置槽位。
-		FreeValue();
+		if( m_typeId != 0 || m_objectIdentity != nullptr )
+			FreeValue();
 		m_engine = value.m_engine;
 	}
 	if( value.m_sharedJavaString )
 	{
 		// 先保住原 String 再退休旧槽，析构回调不能使输入悬空。
-		auto storage = value.GetJavaStringStorage();
+		auto storage = value.m_objectIdentity;
+		void *strPtr = value.m_valueObj;
 		const int typeId = value.m_typeId;
-		FreeValue();
+		if( m_typeId != 0 || m_objectIdentity != nullptr )
+			FreeValue();
 		m_sharedJavaString = true;
 		m_typeId = typeId;
-		m_valueObj = const_cast<std::string*>(&storage->GetString());
+		m_valueObj = strPtr;
 		m_objectIdentity = std::move(storage);
 		return;
 	}
@@ -1131,12 +1166,7 @@ bool CScriptDictValue::Get(double &value) const
 	return Get(&value, asTYPEID_DOUBLE);
 }
 
-int CScriptDictValue::GetTypeId() const
-{
-	return m_typeId;
-}
-
-static void CScriptDictValue_Destruct(CScriptDictValue *obj)
+void CScriptDictValue_Destruct(CScriptDictValue *obj)
 {
 	obj->~CScriptDictValue();
 }
@@ -1229,6 +1259,12 @@ static void CScriptDictValue_opCopyAssign_Generic(asIScriptGeneric *gen)
 {
 	CScriptDictValue *self = (CScriptDictValue*)gen->GetObject();
 	*(CScriptDictValue**)gen->GetAddressOfReturnLocation() = &CScriptDictValue_opAssign(*reinterpret_cast<CScriptDictValue*>(gen->GetArgAddress(0)), self);
+}
+
+void CScriptDictValue_ConstructDirect(CScriptDictValue *self)
+{
+	asIScriptContext *ctx = asGetActiveContext();
+	new(self) CScriptDictValue(ctx ? ctx->GetEngine() : 0);
 }
 
 static void CScriptDictValue_Construct_Generic(asIScriptGeneric *gen)
@@ -1465,7 +1501,7 @@ void RegisterScriptDictionary_Native(asIScriptEngine *engine, bool registerValue
 #else
 	r = engine->RegisterObjectType("dictionaryValue", sizeof(CScriptDictValue), asOBJ_VALUE | asOBJ_ASHANDLE | asOBJ_GC | asOBJ_APP_CLASS_CD); assert( r >= 0 );
 #endif
-	r = engine->RegisterObjectBehaviour("dictionaryValue", asBEHAVE_CONSTRUCT, "void f()", asFUNCTION(CScriptDictValue_Construct_Generic), asCALL_GENERIC); assert(r >= 0);
+	r = engine->RegisterObjectBehaviour("dictionaryValue", asBEHAVE_CONSTRUCT, "void f()", asFUNCTION(CScriptDictValue_ConstructDirect), asCALL_CDECL_OBJFIRST); assert(r >= 0);
 	r = engine->RegisterObjectBehaviour("dictionaryValue", asBEHAVE_DESTRUCT, "void f()", asFUNCTION(CScriptDictValue_Destruct), asCALL_CDECL_OBJLAST); assert( r >= 0 );
 	r = engine->RegisterObjectBehaviour("dictionaryValue", asBEHAVE_ENUMREFS, "void f(int&in)", asMETHOD(CScriptDictValue, EnumReferences), asCALL_THISCALL); assert(r >= 0);
 	r = engine->RegisterObjectBehaviour("dictionaryValue", asBEHAVE_RELEASEREFS, "void f(int&in)", asMETHOD(CScriptDictValue, ReleaseReferences), asCALL_THISCALL); assert(r >= 0);

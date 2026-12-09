@@ -449,6 +449,18 @@ public:
 	mutable int                             typeIdSeqNbr;
 	// Starsector：类型序号仍由 SDK 原入口分配；稠密表只借用实际类型，不额外保活。
 	mutable asCArray<asCTypeInfo*>        typeInfoBySequence;
+	// Starsector 定制：无锁无 TLS 的 GetTypeInfoById 不可变快照与高频宿主元数据槽。
+	struct TypeInfoSnapshot
+	{
+		asUINT       length;
+		asCTypeInfo *entries[1];
+	};
+	mutable std::atomic<TypeInfoSnapshot*> fastTypeInfoSnapshot{0};
+	mutable asCArray<TypeInfoSnapshot*>    retiredTypeInfoSnapshots;
+	void                                  *fastContextPoolPtr = 0;
+	mutable std::atomic<int>               fastStringTypeId{-1};
+	mutable std::atomic<int>               fastDictValueTypeId{-1};
+	void PublishTypeInfoSlotLocked(asUINT sequence, asCTypeInfo *type) const;
 
 	// Garbage collector
 	// 定制：共享 GC 不改变脚本类、函数编号或模块的所属引擎。

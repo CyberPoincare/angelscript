@@ -194,11 +194,13 @@ int PrepareSystemFunctionGeneric(asCScriptFunction *func, asSSystemFunctionInter
 	internal->cleanArgs.SetLength(0);
 	internal->genericArgOffsets.SetLength(func->parameterTypes.GetLength());
 	internal->genericArgFixedTypeIds.SetLength(func->parameterTypes.GetLength());
+	internal->genericArgInOutFlags.SetLength(func->parameterTypes.GetLength());
 	int offset = 0;
 	for( asUINT n = 0; n < func->parameterTypes.GetLength(); n++ )
 	{
 		asCDataType &dt = func->parameterTypes[n];
 		internal->genericArgOffsets[n] = offset;
+		internal->genericArgInOutFlags[n] = func->inOutFlags[n] | (dt.IsReadOnly() ? asTM_CONST : 0);
 		int fixedTypeId = -2;
 		if( dt.GetTokenType() == ttQuestion )
 			fixedTypeId = -1;
@@ -290,6 +292,14 @@ int PrepareSystemFunctionGeneric(asCScriptFunction *func, asSSystemFunctionInter
 		else
 			offset += dt.GetSizeOnStackDWords();
 	}
+
+	// Starsector 定制：在 genericFlags 中同步缓存慢路径标志（0x08 initCallback、0x10 cleanArgs、0x20 returnAutoHandle、0x40 returnNeedsResolve）。
+	const asCObjectType *genericRetObjType = CastToObjectType(func->returnType.GetTypeInfo());
+	internal->genericFlags |=
+		(func->initializationCallback != 0 ? 0x08 : 0) |
+		(internal->cleanArgs.GetLength() > 0 ? 0x10 : 0) |
+		(internal->returnAutoHandle ? 0x20 : 0) |
+		(((internal->genericFlags & 4) != 0 && genericRetObjType != 0 && genericRetObjType->referenceResolver != 0) ? 0x40 : 0);
 
 	return 0;
 }
@@ -669,10 +679,19 @@ int PrepareSystemFunction(asCScriptFunction *func, asSSystemFunctionInterface *i
 				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_PTR_FLOAT;
 		}
 		else if( func->parameterTypes.GetLength() == 1 && !func->parameterTypes[0].IsReference() &&
-		         func->parameterTypes[0].GetTokenType() == ttFloat &&
+		         func->parameterTypes[0].GetTokenType() == ttFloat )
+		{
+			if( !func->returnType.IsReference() && func->returnType.GetTokenType() == ttFloat )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_FLOAT_FLOAT;
+			else if( isDWordScalarType(func->returnType) )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_FLOAT_UINT;
+		}
+		else if( func->parameterTypes.GetLength() == 2 &&
+		         !func->parameterTypes[0].IsReference() && func->parameterTypes[0].GetTokenType() == ttFloat &&
+		         !func->parameterTypes[1].IsReference() && func->parameterTypes[1].GetTokenType() == ttFloat &&
 		         !func->returnType.IsReference() && func->returnType.GetTokenType() == ttFloat )
 		{
-			internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_FLOAT_FLOAT;
+			internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_FLOAT2_FLOAT;
 		}
 		else if( func->parameterTypes.GetLength() == 2 &&
 		         isPointerArg(func->parameterTypes[0]) && isDWordScalarType(func->parameterTypes[1]) &&
@@ -689,6 +708,13 @@ int PrepareSystemFunction(asCScriptFunction *func, asSSystemFunctionInterface *i
 				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_PTR2_BOOL;
 			else if( func->returnType.GetTokenType() == ttFloat )
 				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_PTR2_FLOAT;
+		}
+		else if( func->parameterTypes.GetLength() == 3 &&
+		         isPointerArg(func->parameterTypes[0]) && isPointerArg(func->parameterTypes[1]) &&
+		         !func->parameterTypes[2].IsReference() && func->parameterTypes[2].GetTokenType() == ttFloat &&
+		         (func->returnType.IsReference() || func->returnType.IsObjectHandle()) )
+		{
+			internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_CDECL_PTR2_FLOAT_POINTER;
 		}
 		else if( !func->returnType.IsReference() &&
 		         func->returnType.GetTokenType() == ttFloat && func->parameterTypes.GetLength() == 5 )
@@ -787,6 +813,10 @@ int PrepareSystemFunction(asCScriptFunction *func, asSSystemFunctionInterface *i
 			else if( isPointerArg(func->parameterTypes[0]) && isDWordScalarType(func->parameterTypes[1]) &&
 			         func->returnType.GetTokenType() == ttVoid )
 				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_PTR_UINT_VOID;
+			else if( isPointerArg(func->parameterTypes[0]) && !func->parameterTypes[1].IsReference() &&
+			         func->parameterTypes[1].GetTokenType() == ttBool &&
+			         !func->returnType.IsReference() && func->returnType.GetTokenType() == ttFloat )
+				internal->nativeSimpleCall = asSSystemFunctionInterface::NSC_OBJ_PTR_BOOL_FLOAT;
 		}
 	}
 	bool allReleaseClean = true;
@@ -817,6 +847,14 @@ int PrepareSystemFunction(asCScriptFunction *func, asSSystemFunctionInterface *i
 				internal->directRetDisposition = 1;
 		}
 	}
+	// Starsector 定制：预计算单字节热路径慢分支掩码，避免每次 CALLSYS 逐项测试字段及查询 referenceResolver。
+	const asCObjectType *directRetObjType = CastToObjectType(func->returnType.GetTypeInfo());
+	internal->fastDirectFlags =
+		(internal->callConv == ICC_VIRTUAL_THISCALL ? 0x01 : 0) |
+		(internal->cleanArgs.GetLength() > 0 ? 0x02 : 0) |
+		(internal->returnAutoHandle ? 0x04 : 0) |
+		(func->initializationCallback != 0 ? 0x08 : 0) |
+		((internal->directRetDisposition == 2 && directRetObjType != 0 && directRetObjType->referenceResolver != 0) ? 0x10 : 0);
 #endif
 #endif // !defined(AS_MAX_PORTABILITY)
 	return 0;
@@ -1090,6 +1128,24 @@ int CallSystemFunction(int id, asCContext *context)
 			case asSSystemFunctionInterface::NSC_CDECL_PTR_UINT_POINTER:
 				retVal = asQWORD(asPWORD(((void* (*)(void*, asDWORD))func)(*(void**)args, args[AS_PTR_SIZE])));
 				break;
+			case asSSystemFunctionInterface::NSC_CDECL_PTR2_FLOAT_POINTER:
+				retVal = asQWORD(asPWORD(((void* (*)(void*, void*, float))func)(((void**)args)[0], ((void**)args)[1], *(float*)(args + 2 * AS_PTR_SIZE))));
+				break;
+			case asSSystemFunctionInterface::NSC_CDECL_FLOAT2_FLOAT:
+			{
+				const float r = ((float (*)(float, float))func)(((float*)args)[0], ((float*)args)[1]);
+				memcpy(&retVal, &r, sizeof(r));
+				break;
+			}
+			case asSSystemFunctionInterface::NSC_CDECL_FLOAT_UINT:
+				retVal = ((asDWORD (*)(float))func)(*(float*)args);
+				break;
+			case asSSystemFunctionInterface::NSC_OBJ_PTR_BOOL_FLOAT:
+			{
+				const float r = ((float (*)(void*, void*, bool))func)(obj, *(void**)args, (*(asBYTE*)(args + AS_PTR_SIZE)) != 0);
+				memcpy(&retVal, &r, sizeof(r));
+				break;
+			}
 			default:
 				asASSERT(false);
 			}

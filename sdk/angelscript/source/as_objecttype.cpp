@@ -42,6 +42,7 @@
 #include "as_objecttype.h"
 #include "as_configgroup.h"
 #include "as_scriptengine.h"
+#include "as_scriptobject.h"
 
 BEGIN_AS_NAMESPACE
 
@@ -75,6 +76,80 @@ asUINT asCObjectType::GetChildFuncdefCount() const
 	return childFuncDefs.GetLength();
 }
 
+AS_API asIScriptFunction *asLookupHotPluginMethod(const asITypeInfo *type, int slot, const char *canonicalDecl, asBYTE *outFlags, short *outOffset)
+{
+	if( !type || slot < 0 || slot >= asCObjectType::kHotPluginMethodSlotCount ) return 0;
+	const asCObjectType *ot = CastToObjectType(const_cast<asCTypeInfo*>(static_cast<const asCTypeInfo*>(type)));
+	if( !ot || ot->module == 0 ) return 0;
+	const auto &entry = ot->hotPluginMethods[slot];
+	if( entry.canonicalDecl.load(std::memory_order_acquire) == canonicalDecl &&
+	    entry.method != 0 &&
+	    entry.methodCount == ot->methods.GetLength() )
+	{
+		if( outFlags ) *outFlags = entry.flags;
+		if( outOffset ) *outOffset = entry.fieldOffset;
+		return entry.method;
+	}
+	return 0;
+}
+
+AS_API void asStoreHotPluginMethod(const asITypeInfo *type, int slot, const char *canonicalDecl, asIScriptFunction *method, asBYTE flags, short offset)
+{
+	if( !type || slot < 0 || slot >= asCObjectType::kHotPluginMethodSlotCount || !method ) return;
+	const asCObjectType *ot = CastToObjectType(const_cast<asCTypeInfo*>(static_cast<const asCTypeInfo*>(type)));
+	if( !ot || ot->module == 0 ) return;
+	auto &entry = ot->hotPluginMethods[slot];
+	entry.canonicalDecl.store(0, std::memory_order_release);
+	entry.method = static_cast<asCScriptFunction*>(method);
+	entry.methodCount = ot->methods.GetLength();
+	entry.flags = flags;
+	entry.fieldOffset = offset;
+	entry.canonicalDecl.store(canonicalDecl, std::memory_order_release);
+}
+
+AS_API bool asDirectScriptObjectMatchesTargetFast(const asIScriptObject *obj, int targetTypeId)
+{
+	if( !obj ) return false;
+	const auto *so = static_cast<const asCScriptObject*>(obj);
+	const asCObjectType *actual = so->objType;
+	if( !actual || !actual->engine ) return false;
+	const int baseTarget = targetTypeId & (asTYPEID_MASK_OBJECT | asTYPEID_MASK_SEQNBR);
+	if( actual->typeId == baseTarget ) return true;
+	const asQWORD key = (asQWORD(asUINT(baseTarget)) << 2U);
+	const int slot = int((asUINT(baseTarget) * 2654435761U) >> 30U) & (asCObjectType::kCastTargetCacheCount - 1);
+	const asQWORD cached = actual->castTargetCache[slot].load(std::memory_order_relaxed);
+	if( (cached & ~asQWORD(3ULL)) == key && (cached & 1ULL) != 0 )
+		return (cached & 2ULL) != 0;
+	const asCTypeInfo *targetInfo = static_cast<const asCTypeInfo*>(actual->engine->GetTypeInfoById(baseTarget));
+	const asCObjectType *target = CastToObjectType(const_cast<asCTypeInfo*>(targetInfo));
+	if( !target ) return false;
+	bool matched = false;
+	if( target->IsInterface() )
+	{
+		const asUINT cnt = actual->interfaces.GetLength();
+		asCObjectType * const *intfs = actual->interfaces.AddressOf();
+		for( asUINT i = 0; i < cnt; ++i )
+			if( intfs[i] == target ) { matched = true; break; }
+	}
+	else
+	{
+		for( const asCObjectType *base = actual->derivedFrom; base != 0; base = base->derivedFrom )
+			if( base == target ) { matched = true; break; }
+	}
+	actual->castTargetCache[slot].store(key | (matched ? 3ULL : 1ULL), std::memory_order_relaxed);
+	return matched;
+}
+
+AS_API void asRegisterTypeFastTryRelease(asIScriptEngine *engine, const char *typeName, bool (*fn)(void *))
+{
+	if( !engine || !typeName ) return;
+	asITypeInfo *ti = engine->GetTypeInfoByDecl(typeName);
+	if( !ti ) return;
+	asCObjectType *ot = CastToObjectType(static_cast<asCTypeInfo*>(ti));
+	if( !ot ) return;
+	ot->beh.fastTryRelease = fn;
+}
+
 // interface
 asITypeInfo *asCObjectType::GetChildFuncdef(asUINT index) const
 {
@@ -87,6 +162,7 @@ asITypeInfo *asCObjectType::GetChildFuncdef(asUINT index) const
 // internal
 void asCObjectType::DestroyInternal()
 {
+	ClearHotPluginMethods();
 	if( engine == 0 ) return;
 
 	// Skip this for list patterns as they do not increase the references
@@ -620,6 +696,7 @@ void asCObjectType::ReleaseAllProperties()
 // internal
 void asCObjectType::AppendMethod(int id, const asCString &methodName)
 {
+	ClearHotPluginMethods();
 	const asUINT slot = asUINT(methods.GetLength());
 	methods.PushLast(id);
 	if( methodName == "opCast" || methodName == "opImplCast" )
@@ -628,6 +705,7 @@ void asCObjectType::AppendMethod(int id, const asCString &methodName)
 
 void asCObjectType::RemoveMethod(asUINT index)
 {
+	ClearHotPluginMethods();
 	methods.RemoveIndex(index);
 	for( asUINT n = 0; n < refCastMethodSlots.GetLength(); )
 	{
@@ -643,6 +721,7 @@ void asCObjectType::RemoveMethod(asUINT index)
 
 void asCObjectType::ReleaseAllFunctions()
 {
+	ClearHotPluginMethods();
 	beh.factory     = 0;
 	beh.copyfactory = 0;
 	for( asUINT a = 0; a < beh.factories.GetLength(); a++ )

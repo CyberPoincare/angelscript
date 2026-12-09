@@ -50,6 +50,7 @@ public:
 	void AddRef() const;
 	void Release() const;
 	bool TryReleaseFast() const;
+	void ClearGcFlagFast() const { if( gcFlag ) gcFlag = false; }
 
 	// Type information
 	asITypeInfo *GetArrayObjectType() const;
@@ -157,19 +158,22 @@ private:
 	struct customLess;
 };
 
-// 与 SDK as_atomic.cpp 的 macOS 分支相同；增引用使用 relaxed，减引用使用 acq_rel。
+// Starsector 定制：全平台统一使用 C++17 std::atomic；增引用用 relaxed，非零减引用用 release，归零前加 acquire 栅栏。
 inline int scriptArrayAtomicInc(int& value) {
-#if !defined(AS_NO_THREADS) && !defined(AS_NO_ATOMIC) && (defined(__APPLE__))
- return reinterpret_cast<std::atomic<int>*>(&value)->fetch_add(1, std::memory_order_relaxed) + 1;
+#if !defined(AS_NO_THREADS) && !defined(AS_NO_ATOMIC)
+	return reinterpret_cast<std::atomic<int>*>(&value)->fetch_add(1, std::memory_order_relaxed) + 1;
 #else
- return asAtomicInc(value);
+	return asAtomicInc(value);
 #endif
 }
 inline int scriptArrayAtomicDec(int& value) {
-#if !defined(AS_NO_THREADS) && !defined(AS_NO_ATOMIC) && (defined(__APPLE__))
- return reinterpret_cast<std::atomic<int>*>(&value)->fetch_sub(1, std::memory_order_acq_rel) - 1;
+#if !defined(AS_NO_THREADS) && !defined(AS_NO_ATOMIC)
+	const int remaining = reinterpret_cast<std::atomic<int>*>(&value)->fetch_sub(1, std::memory_order_release) - 1;
+	if( remaining == 0 )
+		std::atomic_thread_fence(std::memory_order_acquire);
+	return remaining;
 #else
- return asAtomicDec(value);
+	return asAtomicDec(value);
 #endif
 }
 inline asUINT CScriptArray::GetSize() const
@@ -250,17 +254,19 @@ inline void CScriptArray::Release() const
 
 inline bool CScriptArray::TryReleaseFast() const
 {
-#if !defined(AS_NO_THREADS) && !defined(AS_NO_ATOMIC) && (defined(__APPLE__))
+#if !defined(AS_NO_THREADS) && !defined(AS_NO_ATOMIC)
 	auto *a = reinterpret_cast<std::atomic<int>*>(&refCount);
 	int cur = a->load(std::memory_order_relaxed);
 	while( cur > 1 )
 	{
-		gcFlag = false;
-		if( a->compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel, std::memory_order_relaxed) )
+		if( gcFlag ) gcFlag = false;
+		// Starsector 定制：计数 > 1 时不销毁对象，只需 release，全平台启用并消除 ARM64 casal 全屏障。
+		if( a->compare_exchange_weak(cur, cur - 1, std::memory_order_release, std::memory_order_relaxed) )
 			return true;
 	}
 	return false;
 #else
+	if( refCount > 1 ) { if( gcFlag ) gcFlag = false; --refCount; return true; }
 	return false;
 #endif
 }

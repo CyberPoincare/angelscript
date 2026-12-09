@@ -579,6 +579,34 @@ extern "C"
 	AS_API asIScriptContext *asGetActiveContext();
 	// Starsector：仅查询无定制状态、无外部持有者的已完成帧；不改变既有接口布局。
 	AS_API bool             asCanReuseContext(asIScriptContext *context);
+	// Starsector：同步执行无返回值单 float、无参 bool / 无参句柄成员脚本方法的零虚调用快路径；保留完整异常、栈保护与 GC 步进语义。
+	AS_API int              asExecuteVoidFloatFast(asIScriptContext *context, asIScriptFunction *function, void *object, float value);
+	AS_API int              asExecuteNoArgBoolFast(asIScriptContext *context, asIScriptFunction *function, void *object, bool *outValue);
+	AS_API int              asExecuteNoArgPtrFast(asIScriptContext *context, asIScriptFunction *function, void *object, void **outValue);
+	AS_API int              asExecuteShipSkillApplyFast(asIScriptContext *context, asIScriptFunction *function, void *object, void *statsApi, asDWORD hullSize, void *idString, float level);
+	AS_API int              asExecuteUnapplyShipSkillFast(asIScriptContext *context, asIScriptFunction *function, void *object, void *statsApi, asDWORD hullSize, void *idString);
+	AS_API int              asExecuteApplyCRToStatsFast(asIScriptContext *context, asIScriptFunction *function, void *object, float cr, void *statsApi, asDWORD hullSize);
+	AS_API int              asExecuteApplyEffectsBeforeShipCreationFast(asIScriptContext *context, asIScriptFunction *function, void *object, asDWORD hullSize, void *statsApi, void *idString);
+	AS_API int              asExecuteNoArgVoidFast(asIScriptContext *context, asIScriptFunction *function, void *object);
+	AS_API int              asExecuteDWordBoolFast(asIScriptContext *context, asIScriptFunction *function, void *object, asDWORD arg0, bool *outValue);
+	AS_API int              asExecuteDWordObjBoolFast(asIScriptContext *context, asIScriptFunction *function, void *object, asDWORD arg0, void *arg1, bool *outValue);
+	// Starsector：运行时接口桥原生跳板辅助（仅用于无副作用转发方法，保留完整挂起/异常/调用栈语义）。
+	AS_API asIScriptFunction *asCanRunNativeBridgeEntry0(const asSVMRegisters *registers, asPWORD entry, asIScriptEngine **outEngine);
+	AS_API void             asFinishNativeReturn(asSVMRegisters *registers, asWORD popWords);
+	AS_API void             asFreeNativeValueObject(asIScriptEngine *engine, void *ptr);
+	AS_API void             asHandleNativeBridgeException(asSVMRegisters *registers);
+	// Starsector：单次非虚直读 generic 参数地址、类型编号与修饰标志，消除热路径双重虚调用。
+	AS_API void             asGetGenericArgFast(const asIScriptGeneric *gen, asUINT arg, void **outAddr, int *outTypeId, asDWORD *outFlags = 0);
+	// Starsector：引擎/类型级高频宿主元数据直读桥，消除热路径 thread_local 与重复哈希查表。
+	AS_API void            *asGetFastContextPool(const asIScriptEngine *engine);
+	AS_API void             asSetFastContextPool(asIScriptEngine *engine, void *pool);
+	AS_API int              asGetFastCoreTypeId(const asIScriptEngine *engine, int slot);
+	AS_API void             asSetFastCoreTypeId(asIScriptEngine *engine, int slot, int typeId);
+	AS_API asIScriptFunction *asLookupHotPluginMethod(const asITypeInfo *type, int slot, const char *canonicalDecl, asBYTE *outFlags, short *outOffset);
+	AS_API void             asStoreHotPluginMethod(const asITypeInfo *type, int slot, const char *canonicalDecl, asIScriptFunction *method, asBYTE flags, short offset);
+	AS_API bool             asDirectScriptObjectMatchesTargetFast(const asIScriptObject *obj, int targetTypeId);
+	// Starsector：注册宿主引用类型的无析构原子快释放回调（仅当 refCount > 1 且成功减 1 并清 GC 标记时返回 true）。
+	AS_API void             asRegisterTypeFastTryRelease(asIScriptEngine *engine, const char *typeName, bool (*fn)(void *));
 
 	// Thread support
 	AS_API int               asPrepareMultithread(asIThreadManager *externalMgr = 0);
@@ -2060,16 +2088,17 @@ const asSBCInfo asBCInfo[256] =
 };
 
 // Macros to access bytecode instruction arguments
-#define asBC_DWORDARG(x)  (*(((AS_NAMESPACE_QUALIFIER asDWORD*)x)+1))
-#define asBC_INTARG(x)    (*(int*)(((AS_NAMESPACE_QUALIFIER asDWORD*)x)+1))
-#define asBC_QWORDARG(x)  (*(AS_NAMESPACE_QUALIFIER asQWORD*)(((AS_NAMESPACE_QUALIFIER asDWORD*)x)+1))
-#define asBC_FLOATARG(x)  (*(float*)(((AS_NAMESPACE_QUALIFIER asDWORD*)x)+1))
-#define asBC_PTRARG(x)    (*(AS_NAMESPACE_QUALIFIER asPWORD*)(((AS_NAMESPACE_QUALIFIER asDWORD*)x)+1))
-#define asBC_WORDARG0(x)  (*(((AS_NAMESPACE_QUALIFIER asWORD*)x)+1))
-#define asBC_WORDARG1(x)  (*(((AS_NAMESPACE_QUALIFIER asWORD*)x)+2))
-#define asBC_SWORDARG0(x) (*(((short*)x)+1))
-#define asBC_SWORDARG1(x) (*(((short*)x)+2))
-#define asBC_SWORDARG2(x) (*(((short*)x)+3))
+// Starsector 定制：对宏参数 x 补全外层括号，避免 (code + pc) 传入 asBC_SWORDARG0/WORDARG0 时按 2 字节步进错位。
+#define asBC_DWORDARG(x)  (*(((AS_NAMESPACE_QUALIFIER asDWORD*)(x))+1))
+#define asBC_INTARG(x)    (*(int*)(((AS_NAMESPACE_QUALIFIER asDWORD*)(x))+1))
+#define asBC_QWORDARG(x)  (*(AS_NAMESPACE_QUALIFIER asQWORD*)(((AS_NAMESPACE_QUALIFIER asDWORD*)(x))+1))
+#define asBC_FLOATARG(x)  (*(float*)(((AS_NAMESPACE_QUALIFIER asDWORD*)(x))+1))
+#define asBC_PTRARG(x)    (*(AS_NAMESPACE_QUALIFIER asPWORD*)(((AS_NAMESPACE_QUALIFIER asDWORD*)(x))+1))
+#define asBC_WORDARG0(x)  (*(((AS_NAMESPACE_QUALIFIER asWORD*)(x))+1))
+#define asBC_WORDARG1(x)  (*(((AS_NAMESPACE_QUALIFIER asWORD*)(x))+2))
+#define asBC_SWORDARG0(x) (*(((short*)(x))+1))
+#define asBC_SWORDARG1(x) (*(((short*)(x))+2))
+#define asBC_SWORDARG2(x) (*(((short*)(x))+3))
 
 
 END_AS_NAMESPACE

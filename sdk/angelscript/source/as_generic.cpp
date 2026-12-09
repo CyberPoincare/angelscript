@@ -257,6 +257,10 @@ void *asCGeneric::GetArgAddress(asUINT arg)
 	if( arg >= (unsigned)sysFunction->parameterTypes.GetLength() )
 		return 0;
 
+	const asSSystemFunctionInterface *intf = sysFunction->sysFuncIntf;
+	if( arg < intf->genericArgInOutFlags.GetLength() && (intf->genericArgInOutFlags[arg] & asTM_INOUTREF) != 0 )
+		return (void*)*(asPWORD*)(&stackPointer[arg == 0 ? 0 : intf->genericArgOffsets[arg]]);
+
 	// Verify that the type is correct
 	asCDataType *dt = &sysFunction->parameterTypes[arg];
 	if( !dt->IsReference() && !dt->IsObjectHandle() )
@@ -314,10 +318,17 @@ int asCGeneric::GetArgTypeId(asUINT arg, asDWORD *flags) const
 
 	if( flags )
 	{
-		*flags = sysFunction->inOutFlags[arg];
-		*flags |= sysFunction->parameterTypes[arg].IsReadOnly() ? asTM_CONST : 0;
+		const asSSystemFunctionInterface *intf = sysFunction->sysFuncIntf;
+		if( arg < intf->genericArgInOutFlags.GetLength() )
+			*flags = intf->genericArgInOutFlags[arg];
+		else
+		{
+			*flags = sysFunction->inOutFlags[arg];
+			*flags |= sysFunction->parameterTypes[arg].IsReadOnly() ? asTM_CONST : 0;
+		}
 	}
 
+	const asSSystemFunctionInterface *intf = sysFunction->sysFuncIntf;
 	asCArray<int> &fixedIds = sysFunction->sysFuncIntf->genericArgFixedTypeIds;
 	if( arg < fixedIds.GetLength() )
 	{
@@ -325,7 +336,7 @@ int asCGeneric::GetArgTypeId(asUINT arg, asDWORD *flags) const
 		if( fixedId >= 0 )
 			return fixedId;
 		if( fixedId == -1 )
-			return stackPointer[GetArgOffset(arg) + AS_PTR_SIZE];
+			return stackPointer[(arg == 0 ? 0 : intf->genericArgOffsets[arg]) + AS_PTR_SIZE];
 		const int resolved = engine->GetTypeIdFromDataType(sysFunction->parameterTypes[arg]);
 		if( resolved >= 0 )
 			fixedIds[arg] = resolved;
@@ -337,6 +348,78 @@ int asCGeneric::GetArgTypeId(asUINT arg, asDWORD *flags) const
 		return engine->GetTypeIdFromDataType(*dt);
 	else
 		return stackPointer[GetArgOffset(arg) + AS_PTR_SIZE];
+}
+
+// Starsector 定制：单次非虚直读 generic 参数地址、类型编号与修饰标志。
+AS_API void asGetGenericArgFast(const asIScriptGeneric *gen, asUINT arg, void **outAddr, int *outTypeId, asDWORD *outFlags)
+{
+	if( !gen )
+	{
+		if( outAddr ) *outAddr = 0;
+		if( outTypeId ) *outTypeId = 0;
+		if( outFlags ) *outFlags = 0;
+		return;
+	}
+	const auto *g = static_cast<const asCGeneric*>(gen);
+	const asCScriptFunction *fn = g->sysFunction;
+	if( arg >= (unsigned)fn->parameterTypes.GetLength() )
+	{
+		if( outAddr ) *outAddr = 0;
+		if( outTypeId ) *outTypeId = 0;
+		if( outFlags ) *outFlags = 0;
+		return;
+	}
+	asSSystemFunctionInterface *intf = fn->sysFuncIntf;
+	const int offset = (arg == 0)
+		? 0
+		: (arg < intf->genericArgOffsets.GetLength() ? intf->genericArgOffsets[arg] : g->GetArgOffset(arg));
+	asDWORD flagsVal = 0;
+	if( arg < intf->genericArgInOutFlags.GetLength() )
+		flagsVal = intf->genericArgInOutFlags[arg];
+	else
+	{
+		flagsVal = fn->inOutFlags[arg];
+		flagsVal |= fn->parameterTypes[arg].IsReadOnly() ? asTM_CONST : 0;
+	}
+	if( outFlags ) *outFlags = flagsVal;
+	if( outTypeId )
+	{
+		asCArray<int> &fixedIds = intf->genericArgFixedTypeIds;
+		if( arg < fixedIds.GetLength() )
+		{
+			const int fixedId = fixedIds[arg];
+			if( fixedId >= 0 )
+				*outTypeId = fixedId;
+			else if( fixedId == -1 )
+				*outTypeId = (int)g->stackPointer[offset + AS_PTR_SIZE];
+			else
+			{
+				const int resolved = g->engine->GetTypeIdFromDataType(fn->parameterTypes[arg]);
+				if( resolved >= 0 ) fixedIds[arg] = resolved;
+				*outTypeId = resolved;
+			}
+		}
+		else
+		{
+			const asCDataType &dt = fn->parameterTypes[arg];
+			*outTypeId = (dt.GetTokenType() != ttQuestion)
+				? g->engine->GetTypeIdFromDataType(dt)
+				: (int)g->stackPointer[offset + AS_PTR_SIZE];
+		}
+	}
+	if( outAddr )
+	{
+		if( (flagsVal & asTM_INOUTREF) != 0 )
+			*outAddr = (void*)*(asPWORD*)(&g->stackPointer[offset]);
+		else
+		{
+			const asCDataType &dt = fn->parameterTypes[arg];
+			if( !dt.IsReference() && dt.IsObject() && !dt.IsObjectHandle() )
+				*outAddr = *(void**)&g->stackPointer[offset];
+			else
+				*outAddr = (void*)&g->stackPointer[offset];
+		}
+	}
 }
 
 // interface

@@ -16,6 +16,7 @@
 #include <angelscript.h>
 #endif
 
+#include <cstdint>
 #include <string>
 
 //---------------------------
@@ -47,6 +48,8 @@ BEGIN_AS_NAMESPACE
 
 void RegisterStdString(asIScriptEngine *engine);
 void RegisterStdStringUtils(asIScriptEngine *engine);
+// Starsector 定制：零拷贝、零插入只读判定给定地址是否为 CStdStringFactory 字符串字面量。
+bool asCheckStdStringConstant(asIStringFactory *factory, const void *ptr, std::uint64_t *outEraseVersion);
 
 END_AS_NAMESPACE
 

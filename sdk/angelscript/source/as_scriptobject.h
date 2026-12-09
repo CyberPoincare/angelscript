@@ -81,6 +81,7 @@ public:
 	int                    AddRef() const;
 	int                    Release() const;
 	bool                   TryReleaseFast() const;
+	void                   ClearGcFlagFast() const { if( gcFlag ) gcFlag = false; }
 	asILockableSharedBool *GetWeakRefFlag() const;
 
 	// Type info
@@ -200,7 +201,7 @@ inline bool asCScriptObject::TryReleaseFast() const
 	if( refCount.get() <= 1 )
 #endif
 		return false;
-	gcFlag = false;
+	if( gcFlag ) gcFlag = false;
 	return refCount.tryDecIfGreaterThanOne();
 }
 

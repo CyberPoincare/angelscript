@@ -223,6 +223,8 @@ asCContext::asCContext(asCScriptEngine *engine, bool holdRef)
 	m_lineCallbackObj           = 0;
 	m_returnValueSize           = 0;
 	m_stackIndex                = 0;
+	m_fastStackLimit            = InvalidFastStackLimit();
+	m_fastCallStackLimit        = 0;
 }
 
 asCContext::~asCContext()
@@ -324,6 +326,8 @@ void asCContext::DetachEngine()
 	}
 	m_stackBlocks.SetLength(0);
 	m_stackBlockSize = 0;
+	m_fastStackLimit = InvalidFastStackLimit();
+	m_fastCallStackLimit = 0;
 
 	// Clean the user data
 	for( asUINT n = 0; n < m_userData.GetLength(); n += 2 )
@@ -666,6 +670,7 @@ int asCContext::SetCallStateRegisters(asUINT stackLevel, asDWORD stackFramePoint
 		m_regs.programPointer    = programPointer;
 		m_regs.stackPointer      = DeserializeStackPointer(stackPointer);
 		m_stackIndex             = stackIndex;
+		SyncFastStackLimit();
 	}
 	else
 	{
@@ -750,6 +755,7 @@ int asCContext::Prepare(asIScriptFunction *func)
 		// Reset stack pointer
 		m_regs.stackPointer = m_originalStackPointer;
 		m_stackIndex = m_originalStackIndex;
+		SyncFastStackLimit();
 
 		asASSERT(int(m_stackIndex) == DetermineStackIndex(m_regs.stackPointer));
 	}
@@ -805,7 +811,10 @@ int asCContext::Prepare(asIScriptFunction *func)
 
 		// Set up the call stack too
 		if (m_callStack.GetCapacity() < m_engine->ep.initCallStackSize)
+		{
 			m_callStack.AllocateNoConstruct(m_engine->ep.initCallStackSize * CALLSTACK_FRAME_SIZE, true);
+			SyncFastCallStackLimit();
+		}
 	}
 
 	// Reset state
@@ -828,7 +837,14 @@ int asCContext::Prepare(asIScriptFunction *func)
 	m_regs.stackPointer      = m_regs.stackFramePointer;
 
 	// Set arguments to 0
-	memset(m_regs.stackPointer, 0, 4*m_argumentsSize);
+	// Starsector 定制：绝大多数调用参数 <= 4 个双字，内联清零避免跨库进入 _platform_memset。
+	if( m_argumentsSize <= 4 )
+	{
+		for( int n = 0; n < m_argumentsSize; ++n )
+			m_regs.stackPointer[n] = 0;
+	}
+	else
+		memset(m_regs.stackPointer, 0, 4*m_argumentsSize);
 
 	if( m_returnValueSize )
 	{
@@ -895,6 +911,7 @@ int asCContext::Unprepare()
 		// Reset stack pointer
 		m_regs.stackPointer = m_originalStackPointer;
 		m_stackIndex = m_originalStackIndex;
+		SyncFastStackLimit();
 	}
 
 	// Clear function pointers
@@ -1648,6 +1665,1582 @@ int asCContext::Execute()
 	return asERROR;
 }
 
+// Starsector 定制：热路径快执行器共用的自动 GC 步进（新增对象已在 AddScriptObjectToGC 批量触发回收，
+// 此处仅在大批量单次分配或空闲窗口期补步，独立非共享引擎仍保持每次调用推进）。
+static inline void RunFastAutoGcStep(asCScriptEngine *engine, asUINT gcPreObjects)
+{
+	if( !engine->ep.autoGarbageCollect ) return;
+	const asUINT gcPosObjects = engine->gc->GetCurrentObjectCountFast();
+	if( gcPosObjects > gcPreObjects + 15u )
+		engine->GarbageCollect(asGC_ONE_STEP | asGC_DESTROY_GARBAGE, gcPosObjects - gcPreObjects);
+	else if( gcPosObjects > 0 && (!engine->gcOwner || engine->gc->DueForSharedIdleStep()) )
+		engine->GarbageCollect(asGC_ONE_STEP | asGC_DESTROY_GARBAGE | asGC_DETECT_GARBAGE, 1);
+}
+
+// Starsector 定制：同步执行无返回值单 float 成员脚本方法的直达入口；不跳过对象保活、嵌套上限、异常栈或自动 GC 步进。
+int asExecuteVoidFloatFast(asIScriptContext *context, asIScriptFunction *function, void *object, float value)
+{
+	auto *ctx = static_cast<asCContext*>(context);
+	auto *func = reinterpret_cast<asCScriptFunction*>(function);
+	if( ctx == 0 || func == 0 || object == 0 )
+		return asINVALID_ARG;
+
+	asCScriptEngine *engine = ctx->m_engine;
+	asJITFunction const entryFn = func->fastEntry0;
+	constexpr int argSize = AS_PTR_SIZE + 1;
+	if( ctx->m_status == asEXECUTION_UNINITIALIZED &&
+	    ctx->m_initialFunction == 0 &&
+	    !ctx->m_lineCallback &&
+	    engine != 0 && engine->isPrepared && engine == func->engine &&
+	    entryFn != 0 &&
+	    func->objectType != 0 &&
+	    func->returnType.GetTokenType() == ttVoid &&
+	    func->parameterTypes.GetLength() == 1 &&
+	    func->parameterTypes[0].GetTokenType() == ttFloat &&
+	    !func->parameterTypes[0].IsReference() &&
+	    ctx->m_stackBlocks.GetLength() > 0 &&
+	    ctx->m_callStack.GetCapacity() >= engine->ep.initCallStackSize &&
+	    ctx->m_regs.stackPointer - (argSize + func->fastStackNeeded + RESERVE_STACK) >= ctx->m_stackBlocks[ctx->m_stackIndex] )
+	{
+		if( ctx->m_exceptionFunction != 0 || ctx->m_exceptionLine != -1 )
+			ctx->ClearException();
+		if( ctx->m_fastStackLimit == asCContext::InvalidFastStackLimit() ) ctx->SyncFastStackLimit();
+		if( ctx->m_fastCallStackLimit == 0 ) ctx->SyncFastCallStackLimit();
+		ctx->m_doAbort                = false;
+		ctx->m_doSuspend              = false;
+		ctx->m_regs.doProcessSuspend  = false;
+		ctx->m_externalSuspendRequest = false;
+
+		func->AddRef();
+		ctx->m_initialFunction = func;
+		ctx->m_currentFunction = func;
+		ctx->m_argumentsSize   = argSize;
+		ctx->m_returnValueSize = 0;
+
+		asDWORD * const origSp = ctx->m_regs.stackPointer;
+		const asUINT origIdx   = ctx->m_stackIndex;
+		ctx->m_originalStackPointer = origSp;
+		ctx->m_originalStackIndex   = origIdx;
+
+		asDWORD * const fp = origSp - argSize;
+		ctx->m_regs.stackFramePointer = fp;
+
+		const bool isScriptObj = (func->objectType->flags & asOBJ_SCRIPT_OBJECT) != 0;
+		if( isScriptObj )
+			static_cast<asCScriptObject*>(object)->AddRef();
+		*(asPWORD*)&fp[0] = (asPWORD)object;
+		*(float*)&fp[AS_PTR_SIZE] = value;
+
+		const asUINT offsetLen = func->fastHeapLocalCount;
+		if( offsetLen )
+		{
+			const int *offsetPtr = func->scriptData->heapLocalOffsets.AddressOf();
+			for( asUINT n = 0; n < offsetLen; ++n )
+				*(asPWORD*)&fp[-offsetPtr[n]] = 0;
+		}
+		ctx->m_regs.stackPointer   = fp - func->fastVariableSpace;
+		ctx->m_regs.programPointer = func->fastByteCode;
+		ctx->m_status              = asEXECUTION_ACTIVE;
+
+		asCThreadLocalData *tld = asPushActiveContext(ctx);
+		if( tld->activeContexts.GetLength() > engine->ep.maxNestedCalls )
+			ctx->SetInternalException(TXT_TOO_MANY_NESTED_CALLS);
+
+		const asUINT gcPreObjects = engine->ep.autoGarbageCollect ? engine->gc->GetCurrentObjectCountFast() : 0;
+
+		if( ctx->m_status == asEXECUTION_ACTIVE )
+		{
+			entryFn(&ctx->m_regs, 0);
+			if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+				ctx->CleanStack(true);
+		}
+		while( ctx->m_status == asEXECUTION_ACTIVE )
+		{
+			if( !(ctx->m_currentFunction->scriptData->nativeMachineFunction &&
+			      TryNativeInstructionBody(ctx, ctx->m_regs.programPointer, ctx->m_regs.stackPointer, ctx->m_regs.stackFramePointer)) )
+			{
+				ctx->ExecuteNextInterpreted();
+			}
+			if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+				ctx->CleanStack(true);
+		}
+
+		if( ctx->m_lineCallback )
+		{
+			ctx->CallLineCallback();
+			ctx->m_regs.doProcessSuspend = true;
+		}
+		else
+			ctx->m_regs.doProcessSuspend = false;
+		ctx->m_doSuspend = false;
+
+		RunFastAutoGcStep(engine, gcPreObjects);
+
+		asPopActiveContext(tld, ctx);
+
+		if( ctx->m_status == asEXECUTION_FINISHED )
+		{
+			ctx->m_regs.objectType = 0;
+			if( ctx->m_regs.objectRegister )
+				ctx->CleanReturnObject();
+			if( isScriptObj )
+			{
+				asCScriptObject *so = *(asCScriptObject**)&fp[0];
+				if( so ) so->Release();
+			}
+			func->Release();
+			ctx->m_regs.stackPointer      = origSp;
+			if( ctx->m_stackIndex != origIdx )
+			{
+				ctx->m_stackIndex = origIdx;
+				ctx->SyncFastStackLimit();
+			}
+			ctx->m_initialFunction        = 0;
+			ctx->m_currentFunction        = 0;
+			ctx->m_regs.programPointer    = 0;
+			ctx->m_regs.stackFramePointer = 0;
+			ctx->m_status                 = asEXECUTION_UNINITIALIZED;
+			return asEXECUTION_FINISHED;
+		}
+		if( ctx->m_doAbort )
+		{
+			ctx->m_doAbort = false;
+			ctx->m_status  = asEXECUTION_ABORTED;
+			return asEXECUTION_ABORTED;
+		}
+		if( ctx->m_status == asEXECUTION_SUSPENDED )
+			return asEXECUTION_SUSPENDED;
+		if( ctx->m_status == asEXECUTION_EXCEPTION )
+			return asEXECUTION_EXCEPTION;
+		return asERROR;
+	}
+
+	int r = ctx->Prepare(function);
+	if( r >= 0 ) r = ctx->SetObject(object);
+	if( r >= 0 ) r = ctx->SetArgFloat(0, value);
+	if( r >= 0 ) r = ctx->Execute();
+	return r;
+}
+
+// Starsector 定制：同步执行无参 bool 成员脚本方法的零虚调用快路径；不跳过对象保活、嵌套上限、异常栈或自动 GC 步进。
+int asExecuteNoArgBoolFast(asIScriptContext *context, asIScriptFunction *function, void *object, bool *outValue)
+{
+	auto *ctx = static_cast<asCContext*>(context);
+	auto *func = reinterpret_cast<asCScriptFunction*>(function);
+	if( ctx == 0 || func == 0 || object == 0 || outValue == 0 )
+		return asINVALID_ARG;
+
+	asCScriptEngine *engine = ctx->m_engine;
+	asJITFunction const entryFn = func->fastEntry0;
+	constexpr int argSize = AS_PTR_SIZE;
+	if( ctx->m_status == asEXECUTION_UNINITIALIZED &&
+	    ctx->m_initialFunction == 0 &&
+	    !ctx->m_lineCallback &&
+	    engine != 0 && engine->isPrepared && engine == func->engine &&
+	    entryFn != 0 &&
+	    func->objectType != 0 &&
+	    func->returnType.GetTokenType() == ttBool &&
+	    !func->returnType.IsReference() &&
+	    func->parameterTypes.GetLength() == 0 &&
+	    ctx->m_stackBlocks.GetLength() > 0 &&
+	    ctx->m_callStack.GetCapacity() >= engine->ep.initCallStackSize &&
+	    ctx->m_regs.stackPointer - (argSize + func->fastStackNeeded + RESERVE_STACK) >= ctx->m_stackBlocks[ctx->m_stackIndex] )
+	{
+		if( ctx->m_exceptionFunction != 0 || ctx->m_exceptionLine != -1 )
+			ctx->ClearException();
+		if( ctx->m_fastStackLimit == asCContext::InvalidFastStackLimit() ) ctx->SyncFastStackLimit();
+		if( ctx->m_fastCallStackLimit == 0 ) ctx->SyncFastCallStackLimit();
+		ctx->m_doAbort                = false;
+		ctx->m_doSuspend              = false;
+		ctx->m_regs.doProcessSuspend  = false;
+		ctx->m_externalSuspendRequest = false;
+
+		func->AddRef();
+		ctx->m_initialFunction = func;
+		ctx->m_currentFunction = func;
+		ctx->m_argumentsSize   = argSize;
+		ctx->m_returnValueSize = 0;
+
+		asDWORD * const origSp = ctx->m_regs.stackPointer;
+		const asUINT origIdx   = ctx->m_stackIndex;
+		ctx->m_originalStackPointer = origSp;
+		ctx->m_originalStackIndex   = origIdx;
+
+		asDWORD * const fp = origSp - argSize;
+		ctx->m_regs.stackFramePointer = fp;
+
+		const bool isScriptObj = (func->objectType->flags & asOBJ_SCRIPT_OBJECT) != 0;
+		if( isScriptObj )
+			static_cast<asCScriptObject*>(object)->AddRef();
+		*(asPWORD*)&fp[0] = (asPWORD)object;
+
+		const asUINT offsetLen = func->fastHeapLocalCount;
+		if( offsetLen )
+		{
+			const int *offsetPtr = func->scriptData->heapLocalOffsets.AddressOf();
+			for( asUINT n = 0; n < offsetLen; ++n )
+				*(asPWORD*)&fp[-offsetPtr[n]] = 0;
+		}
+		ctx->m_regs.stackPointer   = fp - func->fastVariableSpace;
+		ctx->m_regs.programPointer = func->fastByteCode;
+		ctx->m_status              = asEXECUTION_ACTIVE;
+
+		asCThreadLocalData *tld = asPushActiveContext(ctx);
+		if( tld->activeContexts.GetLength() > engine->ep.maxNestedCalls )
+			ctx->SetInternalException(TXT_TOO_MANY_NESTED_CALLS);
+
+		const asUINT gcPreObjects = engine->ep.autoGarbageCollect ? engine->gc->GetCurrentObjectCountFast() : 0;
+
+		if( ctx->m_status == asEXECUTION_ACTIVE )
+		{
+			entryFn(&ctx->m_regs, 0);
+			if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+				ctx->CleanStack(true);
+		}
+		while( ctx->m_status == asEXECUTION_ACTIVE )
+		{
+			if( !(ctx->m_currentFunction->scriptData->nativeMachineFunction &&
+			      TryNativeInstructionBody(ctx, ctx->m_regs.programPointer, ctx->m_regs.stackPointer, ctx->m_regs.stackFramePointer)) )
+			{
+				ctx->ExecuteNextInterpreted();
+			}
+			if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+				ctx->CleanStack(true);
+		}
+
+		if( ctx->m_lineCallback )
+		{
+			ctx->CallLineCallback();
+			ctx->m_regs.doProcessSuspend = true;
+		}
+		else
+			ctx->m_regs.doProcessSuspend = false;
+		ctx->m_doSuspend = false;
+
+		RunFastAutoGcStep(engine, gcPreObjects);
+
+		asPopActiveContext(tld, ctx);
+
+		if( ctx->m_status == asEXECUTION_FINISHED )
+		{
+			*outValue = (*(asBYTE*)&ctx->m_regs.valueRegister) != 0;
+			ctx->m_regs.objectType = 0;
+			if( ctx->m_regs.objectRegister )
+				ctx->CleanReturnObject();
+			if( isScriptObj )
+			{
+				asCScriptObject *so = *(asCScriptObject**)&fp[0];
+				if( so ) so->Release();
+			}
+			func->Release();
+			ctx->m_regs.stackPointer      = origSp;
+			if( ctx->m_stackIndex != origIdx )
+			{
+				ctx->m_stackIndex = origIdx;
+				ctx->SyncFastStackLimit();
+			}
+			ctx->m_initialFunction        = 0;
+			ctx->m_currentFunction        = 0;
+			ctx->m_regs.programPointer    = 0;
+			ctx->m_regs.stackFramePointer = 0;
+			ctx->m_status                 = asEXECUTION_UNINITIALIZED;
+			return asEXECUTION_FINISHED;
+		}
+		if( ctx->m_doAbort )
+		{
+			ctx->m_doAbort = false;
+			ctx->m_status  = asEXECUTION_ABORTED;
+			return asEXECUTION_ABORTED;
+		}
+		if( ctx->m_status == asEXECUTION_SUSPENDED )
+			return asEXECUTION_SUSPENDED;
+		if( ctx->m_status == asEXECUTION_EXCEPTION )
+			return asEXECUTION_EXCEPTION;
+		return asERROR;
+	}
+
+	int r = ctx->Prepare(function);
+	if( r >= 0 ) r = ctx->SetObject(object);
+	if( r >= 0 ) r = ctx->Execute();
+	if( r == asEXECUTION_FINISHED ) *outValue = ctx->GetReturnByte() != 0;
+	return r;
+}
+
+// Starsector 定制：同步执行无参句柄返回成员脚本方法的零虚调用快路径；调用方接收一份已加引用的对象句柄（若非空）。
+int asExecuteNoArgPtrFast(asIScriptContext *context, asIScriptFunction *function, void *object, void **outValue)
+{
+	auto *ctx = static_cast<asCContext*>(context);
+	auto *func = reinterpret_cast<asCScriptFunction*>(function);
+	if( ctx == 0 || func == 0 || object == 0 || outValue == 0 )
+		return asINVALID_ARG;
+
+	asCScriptEngine *engine = ctx->m_engine;
+	asJITFunction const entryFn = func->fastEntry0;
+	constexpr int argSize = AS_PTR_SIZE;
+	if( ctx->m_status == asEXECUTION_UNINITIALIZED &&
+	    ctx->m_initialFunction == 0 &&
+	    !ctx->m_lineCallback &&
+	    engine != 0 && engine->isPrepared && engine == func->engine &&
+	    entryFn != 0 &&
+	    func->objectType != 0 &&
+	    func->returnType.IsObjectHandle() &&
+	    !func->returnType.IsReference() &&
+	    func->parameterTypes.GetLength() == 0 &&
+	    ctx->m_stackBlocks.GetLength() > 0 &&
+	    ctx->m_callStack.GetCapacity() >= engine->ep.initCallStackSize &&
+	    ctx->m_regs.stackPointer - (argSize + func->fastStackNeeded + RESERVE_STACK) >= ctx->m_stackBlocks[ctx->m_stackIndex] )
+	{
+		if( ctx->m_exceptionFunction != 0 || ctx->m_exceptionLine != -1 )
+			ctx->ClearException();
+		if( ctx->m_fastStackLimit == asCContext::InvalidFastStackLimit() ) ctx->SyncFastStackLimit();
+		if( ctx->m_fastCallStackLimit == 0 ) ctx->SyncFastCallStackLimit();
+		ctx->m_doAbort                = false;
+		ctx->m_doSuspend              = false;
+		ctx->m_regs.doProcessSuspend  = false;
+		ctx->m_externalSuspendRequest = false;
+
+		func->AddRef();
+		ctx->m_initialFunction = func;
+		ctx->m_currentFunction = func;
+		ctx->m_argumentsSize   = argSize;
+		ctx->m_returnValueSize = 0;
+
+		asDWORD * const origSp = ctx->m_regs.stackPointer;
+		const asUINT origIdx   = ctx->m_stackIndex;
+		ctx->m_originalStackPointer = origSp;
+		ctx->m_originalStackIndex   = origIdx;
+
+		asDWORD * const fp = origSp - argSize;
+		ctx->m_regs.stackFramePointer = fp;
+
+		const bool isScriptObj = (func->objectType->flags & asOBJ_SCRIPT_OBJECT) != 0;
+		if( isScriptObj )
+			static_cast<asCScriptObject*>(object)->AddRef();
+		*(asPWORD*)&fp[0] = (asPWORD)object;
+
+		const asUINT offsetLen = func->fastHeapLocalCount;
+		if( offsetLen )
+		{
+			const int *offsetPtr = func->scriptData->heapLocalOffsets.AddressOf();
+			for( asUINT n = 0; n < offsetLen; ++n )
+				*(asPWORD*)&fp[-offsetPtr[n]] = 0;
+		}
+		ctx->m_regs.stackPointer   = fp - func->fastVariableSpace;
+		ctx->m_regs.programPointer = func->fastByteCode;
+		ctx->m_status              = asEXECUTION_ACTIVE;
+
+		asCThreadLocalData *tld = asPushActiveContext(ctx);
+		if( tld->activeContexts.GetLength() > engine->ep.maxNestedCalls )
+			ctx->SetInternalException(TXT_TOO_MANY_NESTED_CALLS);
+
+		const asUINT gcPreObjects = engine->ep.autoGarbageCollect ? engine->gc->GetCurrentObjectCountFast() : 0;
+
+		if( ctx->m_status == asEXECUTION_ACTIVE )
+		{
+			entryFn(&ctx->m_regs, 0);
+			if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+				ctx->CleanStack(true);
+		}
+		while( ctx->m_status == asEXECUTION_ACTIVE )
+		{
+			if( !(ctx->m_currentFunction->scriptData->nativeMachineFunction &&
+			      TryNativeInstructionBody(ctx, ctx->m_regs.programPointer, ctx->m_regs.stackPointer, ctx->m_regs.stackFramePointer)) )
+			{
+				ctx->ExecuteNextInterpreted();
+			}
+			if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+				ctx->CleanStack(true);
+		}
+
+		if( ctx->m_lineCallback )
+		{
+			ctx->CallLineCallback();
+			ctx->m_regs.doProcessSuspend = true;
+		}
+		else
+			ctx->m_regs.doProcessSuspend = false;
+		ctx->m_doSuspend = false;
+
+		RunFastAutoGcStep(engine, gcPreObjects);
+
+		asPopActiveContext(tld, ctx);
+
+		if( ctx->m_status == asEXECUTION_FINISHED )
+		{
+			void *retObj = ctx->m_regs.objectRegister;
+			ctx->m_regs.objectRegister = 0;
+			ctx->m_regs.objectType = 0;
+			*outValue = retObj;
+			if( isScriptObj )
+			{
+				asCScriptObject *so = *(asCScriptObject**)&fp[0];
+				if( so ) so->Release();
+			}
+			func->Release();
+			ctx->m_regs.stackPointer      = origSp;
+			if( ctx->m_stackIndex != origIdx )
+			{
+				ctx->m_stackIndex = origIdx;
+				ctx->SyncFastStackLimit();
+			}
+			ctx->m_initialFunction        = 0;
+			ctx->m_currentFunction        = 0;
+			ctx->m_regs.programPointer    = 0;
+			ctx->m_regs.stackFramePointer = 0;
+			ctx->m_status                 = asEXECUTION_UNINITIALIZED;
+			return asEXECUTION_FINISHED;
+		}
+		if( ctx->m_doAbort )
+		{
+			ctx->m_doAbort = false;
+			ctx->m_status  = asEXECUTION_ABORTED;
+			return asEXECUTION_ABORTED;
+		}
+		if( ctx->m_status == asEXECUTION_SUSPENDED )
+			return asEXECUTION_SUSPENDED;
+		if( ctx->m_status == asEXECUTION_EXCEPTION )
+			return asEXECUTION_EXCEPTION;
+		return asERROR;
+	}
+
+	int r = ctx->Prepare(function);
+	if( r >= 0 ) r = ctx->SetObject(object);
+	if( r >= 0 ) r = ctx->Execute();
+	if( r == asEXECUTION_FINISHED )
+	{
+		void *retObj = ctx->GetReturnObject();
+		if( retObj ) engine->AddRefScriptObject(retObj, func->returnType.GetTypeInfo());
+		*outValue = retObj;
+	}
+	return r;
+}
+
+// Starsector 定制：同步执行 ShipSkillEffect.apply(MutableShipStatsAPI@, HullSize, const string &in, float) 的零虚调用快路径。
+int asExecuteShipSkillApplyFast(asIScriptContext *context, asIScriptFunction *function, void *object,
+                                void *statsApi, asDWORD hullSize, void *idString, float level)
+{
+	auto *ctx = static_cast<asCContext*>(context);
+	auto *func = reinterpret_cast<asCScriptFunction*>(function);
+	if( ctx == 0 || func == 0 || object == 0 )
+		return asINVALID_ARG;
+
+	asCScriptEngine *engine = ctx->m_engine;
+	asJITFunction const entryFn = func->fastEntry0;
+	constexpr int argSize = 3 * AS_PTR_SIZE + 2;
+	if( ctx->m_status == asEXECUTION_UNINITIALIZED &&
+	    ctx->m_initialFunction == 0 &&
+	    !ctx->m_lineCallback &&
+	    engine != 0 && engine->isPrepared && engine == func->engine &&
+	    entryFn != 0 &&
+	    func->objectType != 0 &&
+	    func->returnType.GetTokenType() == ttVoid &&
+	    func->parameterTypes.GetLength() == 4 &&
+	    func->parameterTypes[0].IsObjectHandle() && !func->parameterTypes[0].IsReference() &&
+	    !func->parameterTypes[1].IsObject() && !func->parameterTypes[1].IsReference() &&
+	    func->parameterTypes[1].GetSizeInMemoryBytes() == 4 &&
+	    func->parameterTypes[2].IsReference() && func->parameterTypes[2].IsObject() &&
+	    func->parameterTypes[3].GetTokenType() == ttFloat && !func->parameterTypes[3].IsReference() &&
+	    ctx->m_stackBlocks.GetLength() > 0 &&
+	    ctx->m_callStack.GetCapacity() >= engine->ep.initCallStackSize &&
+	    ctx->m_regs.stackPointer - (argSize + func->fastStackNeeded + RESERVE_STACK) >= ctx->m_stackBlocks[ctx->m_stackIndex] )
+	{
+		asCObjectType *param0Type = CastToObjectType(func->parameterTypes[0].GetTypeInfo());
+		if( param0Type != 0 && (statsApi == 0 || (param0Type->referenceResolver == 0 && param0Type->beh.fastAddRef != 0)) )
+		{
+			if( ctx->m_exceptionFunction != 0 || ctx->m_exceptionLine != -1 )
+				ctx->ClearException();
+			if( ctx->m_fastStackLimit == asCContext::InvalidFastStackLimit() ) ctx->SyncFastStackLimit();
+			if( ctx->m_fastCallStackLimit == 0 ) ctx->SyncFastCallStackLimit();
+			ctx->m_doAbort                = false;
+			ctx->m_doSuspend              = false;
+			ctx->m_regs.doProcessSuspend  = false;
+			ctx->m_externalSuspendRequest = false;
+
+			func->AddRef();
+			ctx->m_initialFunction = func;
+			ctx->m_currentFunction = func;
+			ctx->m_argumentsSize   = argSize;
+			ctx->m_returnValueSize = 0;
+
+			asDWORD * const origSp = ctx->m_regs.stackPointer;
+			const asUINT origIdx   = ctx->m_stackIndex;
+			ctx->m_originalStackPointer = origSp;
+			ctx->m_originalStackIndex   = origIdx;
+
+			asDWORD * const fp = origSp - argSize;
+			ctx->m_regs.stackFramePointer = fp;
+
+			const bool isScriptObj = (func->objectType->flags & asOBJ_SCRIPT_OBJECT) != 0;
+			if( isScriptObj )
+				static_cast<asCScriptObject*>(object)->AddRef();
+			if( statsApi != 0 )
+				param0Type->beh.fastAddRef(statsApi);
+			*(asPWORD*)&fp[0] = (asPWORD)object;
+			*(asPWORD*)&fp[AS_PTR_SIZE] = (asPWORD)statsApi;
+			fp[2 * AS_PTR_SIZE] = hullSize;
+			*(asPWORD*)&fp[2 * AS_PTR_SIZE + 1] = (asPWORD)idString;
+			*(float*)&fp[3 * AS_PTR_SIZE + 1] = level;
+
+			const asUINT offsetLen = func->fastHeapLocalCount;
+			if( offsetLen )
+			{
+				const int *offsetPtr = func->scriptData->heapLocalOffsets.AddressOf();
+				for( asUINT n = 0; n < offsetLen; ++n )
+					*(asPWORD*)&fp[-offsetPtr[n]] = 0;
+			}
+			ctx->m_regs.stackPointer   = fp - func->fastVariableSpace;
+			ctx->m_regs.programPointer = func->fastByteCode;
+			ctx->m_status              = asEXECUTION_ACTIVE;
+
+			asCThreadLocalData *tld = asPushActiveContext(ctx);
+			if( tld->activeContexts.GetLength() > engine->ep.maxNestedCalls )
+				ctx->SetInternalException(TXT_TOO_MANY_NESTED_CALLS);
+
+			const asUINT gcPreObjects = engine->ep.autoGarbageCollect ? engine->gc->GetCurrentObjectCountFast() : 0;
+
+			if( ctx->m_status == asEXECUTION_ACTIVE )
+			{
+				entryFn(&ctx->m_regs, 0);
+				if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+					ctx->CleanStack(true);
+			}
+			while( ctx->m_status == asEXECUTION_ACTIVE )
+			{
+				if( !(ctx->m_currentFunction->scriptData->nativeMachineFunction &&
+				      TryNativeInstructionBody(ctx, ctx->m_regs.programPointer, ctx->m_regs.stackPointer, ctx->m_regs.stackFramePointer)) )
+				{
+					ctx->ExecuteNextInterpreted();
+				}
+				if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+					ctx->CleanStack(true);
+			}
+
+			if( ctx->m_lineCallback )
+			{
+				ctx->CallLineCallback();
+				ctx->m_regs.doProcessSuspend = true;
+			}
+			else
+				ctx->m_regs.doProcessSuspend = false;
+			ctx->m_doSuspend = false;
+
+			RunFastAutoGcStep(engine, gcPreObjects);
+
+			asPopActiveContext(tld, ctx);
+
+			if( ctx->m_status == asEXECUTION_FINISHED )
+			{
+				ctx->m_regs.objectType = 0;
+				if( ctx->m_regs.objectRegister )
+					ctx->CleanReturnObject();
+				if( isScriptObj )
+				{
+					asCScriptObject *so = *(asCScriptObject**)&fp[0];
+					if( so ) so->Release();
+				}
+				func->Release();
+				ctx->m_regs.stackPointer      = origSp;
+				if( ctx->m_stackIndex != origIdx )
+				{
+					ctx->m_stackIndex = origIdx;
+					ctx->SyncFastStackLimit();
+				}
+				ctx->m_initialFunction        = 0;
+				ctx->m_currentFunction        = 0;
+				ctx->m_regs.programPointer    = 0;
+				ctx->m_regs.stackFramePointer = 0;
+				ctx->m_status                 = asEXECUTION_UNINITIALIZED;
+				return asEXECUTION_FINISHED;
+			}
+			if( ctx->m_doAbort )
+			{
+				ctx->m_doAbort = false;
+				ctx->m_status  = asEXECUTION_ABORTED;
+				return asEXECUTION_ABORTED;
+			}
+			if( ctx->m_status == asEXECUTION_SUSPENDED )
+				return asEXECUTION_SUSPENDED;
+			if( ctx->m_status == asEXECUTION_EXCEPTION )
+				return asEXECUTION_EXCEPTION;
+			return asERROR;
+		}
+	}
+
+	int r = ctx->Prepare(function);
+	if( r >= 0 ) r = ctx->SetObject(object);
+	if( r >= 0 ) r = ctx->SetArgObject(0, statsApi);
+	if( r >= 0 ) r = ctx->SetArgDWord(1, hullSize);
+	if( r >= 0 ) r = ctx->SetArgObject(2, idString);
+	if( r >= 0 ) r = ctx->SetArgFloat(3, level);
+	if( r >= 0 ) r = ctx->Execute();
+	return r;
+}
+
+// Starsector 定制：零虚调用执行 void unapply(MutableShipStatsAPI@, HullSize, const string &in)。
+int asExecuteUnapplyShipSkillFast(asIScriptContext *context, asIScriptFunction *function, void *object,
+                                  void *statsApi, asDWORD hullSize, void *idString)
+{
+	auto *ctx = static_cast<asCContext*>(context);
+	auto *func = reinterpret_cast<asCScriptFunction*>(function);
+	if( ctx == 0 || func == 0 || object == 0 )
+		return asINVALID_ARG;
+
+	asCScriptEngine *engine = ctx->m_engine;
+	asJITFunction const entryFn = func->fastEntry0;
+	constexpr int argSize = 3 * AS_PTR_SIZE + 1;
+	if( ctx->m_status == asEXECUTION_UNINITIALIZED &&
+	    ctx->m_initialFunction == 0 &&
+	    !ctx->m_lineCallback &&
+	    engine != 0 && engine->isPrepared && engine == func->engine &&
+	    entryFn != 0 &&
+	    func->objectType != 0 &&
+	    func->returnType.GetTokenType() == ttVoid &&
+	    func->parameterTypes.GetLength() == 3 &&
+	    func->parameterTypes[0].IsObjectHandle() && !func->parameterTypes[0].IsReference() &&
+	    !func->parameterTypes[1].IsObject() && !func->parameterTypes[1].IsReference() &&
+	    func->parameterTypes[1].GetSizeInMemoryBytes() == 4 &&
+	    func->parameterTypes[2].IsReference() && func->parameterTypes[2].IsObject() &&
+	    ctx->m_stackBlocks.GetLength() > 0 &&
+	    ctx->m_callStack.GetCapacity() >= engine->ep.initCallStackSize &&
+	    ctx->m_regs.stackPointer - (argSize + func->fastStackNeeded + RESERVE_STACK) >= ctx->m_stackBlocks[ctx->m_stackIndex] )
+	{
+		asCObjectType *param0Type = CastToObjectType(func->parameterTypes[0].GetTypeInfo());
+		if( param0Type != 0 && (statsApi == 0 || (param0Type->referenceResolver == 0 && param0Type->beh.fastAddRef != 0)) )
+		{
+			if( ctx->m_exceptionFunction != 0 || ctx->m_exceptionLine != -1 )
+				ctx->ClearException();
+			if( ctx->m_fastStackLimit == asCContext::InvalidFastStackLimit() ) ctx->SyncFastStackLimit();
+			if( ctx->m_fastCallStackLimit == 0 ) ctx->SyncFastCallStackLimit();
+			ctx->m_doAbort                = false;
+			ctx->m_doSuspend              = false;
+			ctx->m_regs.doProcessSuspend  = false;
+			ctx->m_externalSuspendRequest = false;
+
+			func->AddRef();
+			ctx->m_initialFunction = func;
+			ctx->m_currentFunction = func;
+			ctx->m_argumentsSize   = argSize;
+			ctx->m_returnValueSize = 0;
+
+			asDWORD * const origSp = ctx->m_regs.stackPointer;
+			const asUINT origIdx   = ctx->m_stackIndex;
+			ctx->m_originalStackPointer = origSp;
+			ctx->m_originalStackIndex   = origIdx;
+
+			asDWORD * const fp = origSp - argSize;
+			ctx->m_regs.stackFramePointer = fp;
+
+			const bool isScriptObj = (func->objectType->flags & asOBJ_SCRIPT_OBJECT) != 0;
+			if( isScriptObj )
+				static_cast<asCScriptObject*>(object)->AddRef();
+			if( statsApi != 0 )
+				param0Type->beh.fastAddRef(statsApi);
+			*(asPWORD*)&fp[0] = (asPWORD)object;
+			*(asPWORD*)&fp[AS_PTR_SIZE] = (asPWORD)statsApi;
+			fp[2 * AS_PTR_SIZE] = hullSize;
+			*(asPWORD*)&fp[2 * AS_PTR_SIZE + 1] = (asPWORD)idString;
+
+			const asUINT offsetLen = func->fastHeapLocalCount;
+			if( offsetLen )
+			{
+				const int *offsetPtr = func->scriptData->heapLocalOffsets.AddressOf();
+				for( asUINT n = 0; n < offsetLen; ++n )
+					*(asPWORD*)&fp[-offsetPtr[n]] = 0;
+			}
+			ctx->m_regs.stackPointer   = fp - func->fastVariableSpace;
+			ctx->m_regs.programPointer = func->fastByteCode;
+			ctx->m_status              = asEXECUTION_ACTIVE;
+
+			asCThreadLocalData *tld = asPushActiveContext(ctx);
+			if( tld->activeContexts.GetLength() > engine->ep.maxNestedCalls )
+				ctx->SetInternalException(TXT_TOO_MANY_NESTED_CALLS);
+
+			const asUINT gcPreObjects = engine->ep.autoGarbageCollect ? engine->gc->GetCurrentObjectCountFast() : 0;
+
+			if( ctx->m_status == asEXECUTION_ACTIVE )
+			{
+				entryFn(&ctx->m_regs, 0);
+				if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+					ctx->CleanStack(true);
+			}
+			while( ctx->m_status == asEXECUTION_ACTIVE )
+			{
+				if( !(ctx->m_currentFunction->scriptData->nativeMachineFunction &&
+				      TryNativeInstructionBody(ctx, ctx->m_regs.programPointer, ctx->m_regs.stackPointer, ctx->m_regs.stackFramePointer)) )
+				{
+					ctx->ExecuteNextInterpreted();
+				}
+				if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+					ctx->CleanStack(true);
+			}
+
+			if( ctx->m_lineCallback )
+			{
+				ctx->CallLineCallback();
+				ctx->m_regs.doProcessSuspend = true;
+			}
+			else
+				ctx->m_regs.doProcessSuspend = false;
+			ctx->m_doSuspend = false;
+
+			RunFastAutoGcStep(engine, gcPreObjects);
+
+			asPopActiveContext(tld, ctx);
+
+			if( ctx->m_status == asEXECUTION_FINISHED )
+			{
+				ctx->m_regs.objectType = 0;
+				if( ctx->m_regs.objectRegister )
+					ctx->CleanReturnObject();
+				if( isScriptObj )
+				{
+					asCScriptObject *so = *(asCScriptObject**)&fp[0];
+					if( so ) so->Release();
+				}
+				func->Release();
+				ctx->m_regs.stackPointer      = origSp;
+				if( ctx->m_stackIndex != origIdx )
+				{
+					ctx->m_stackIndex = origIdx;
+					ctx->SyncFastStackLimit();
+				}
+				ctx->m_initialFunction        = 0;
+				ctx->m_currentFunction        = 0;
+				ctx->m_regs.programPointer    = 0;
+				ctx->m_regs.stackFramePointer = 0;
+				ctx->m_status                 = asEXECUTION_UNINITIALIZED;
+				return asEXECUTION_FINISHED;
+			}
+			if( ctx->m_doAbort )
+			{
+				ctx->m_doAbort = false;
+				ctx->m_status  = asEXECUTION_ABORTED;
+				return asEXECUTION_ABORTED;
+			}
+			if( ctx->m_status == asEXECUTION_SUSPENDED )
+				return asEXECUTION_SUSPENDED;
+			if( ctx->m_status == asEXECUTION_EXCEPTION )
+				return asEXECUTION_EXCEPTION;
+			return asERROR;
+		}
+	}
+
+	int r = ctx->Prepare(function);
+	if( r >= 0 ) r = ctx->SetObject(object);
+	if( r >= 0 ) r = ctx->SetArgObject(0, statsApi);
+	if( r >= 0 ) r = ctx->SetArgDWord(1, hullSize);
+	if( r >= 0 ) r = ctx->SetArgObject(2, idString);
+	if( r >= 0 ) r = ctx->Execute();
+	return r;
+}
+
+// Starsector 定制：零虚调用执行 void applyCRToStats(float, MutableShipStatsAPI@, HullSize)。
+int asExecuteApplyCRToStatsFast(asIScriptContext *context, asIScriptFunction *function, void *object,
+                                float cr, void *statsApi, asDWORD hullSize)
+{
+	auto *ctx = static_cast<asCContext*>(context);
+	auto *func = reinterpret_cast<asCScriptFunction*>(function);
+	if( ctx == 0 || func == 0 || object == 0 )
+		return asINVALID_ARG;
+
+	asCScriptEngine *engine = ctx->m_engine;
+	asJITFunction const entryFn = func->fastEntry0;
+	constexpr int argSize = 2 * AS_PTR_SIZE + 2;
+	if( ctx->m_status == asEXECUTION_UNINITIALIZED &&
+	    ctx->m_initialFunction == 0 &&
+	    !ctx->m_lineCallback &&
+	    engine != 0 && engine->isPrepared && engine == func->engine &&
+	    entryFn != 0 &&
+	    func->objectType != 0 &&
+	    func->returnType.GetTokenType() == ttVoid &&
+	    func->parameterTypes.GetLength() == 3 &&
+	    func->parameterTypes[0].GetTokenType() == ttFloat && !func->parameterTypes[0].IsReference() &&
+	    func->parameterTypes[1].IsObjectHandle() && !func->parameterTypes[1].IsReference() &&
+	    !func->parameterTypes[2].IsObject() && !func->parameterTypes[2].IsReference() &&
+	    func->parameterTypes[2].GetSizeInMemoryBytes() == 4 &&
+	    ctx->m_stackBlocks.GetLength() > 0 &&
+	    ctx->m_callStack.GetCapacity() >= engine->ep.initCallStackSize &&
+	    ctx->m_regs.stackPointer - (argSize + func->fastStackNeeded + RESERVE_STACK) >= ctx->m_stackBlocks[ctx->m_stackIndex] )
+	{
+		asCObjectType *param1Type = CastToObjectType(func->parameterTypes[1].GetTypeInfo());
+		if( param1Type != 0 && (statsApi == 0 || (param1Type->referenceResolver == 0 && param1Type->beh.fastAddRef != 0)) )
+		{
+			if( ctx->m_exceptionFunction != 0 || ctx->m_exceptionLine != -1 )
+				ctx->ClearException();
+			if( ctx->m_fastStackLimit == asCContext::InvalidFastStackLimit() ) ctx->SyncFastStackLimit();
+			if( ctx->m_fastCallStackLimit == 0 ) ctx->SyncFastCallStackLimit();
+			ctx->m_doAbort                = false;
+			ctx->m_doSuspend              = false;
+			ctx->m_regs.doProcessSuspend  = false;
+			ctx->m_externalSuspendRequest = false;
+
+			func->AddRef();
+			ctx->m_initialFunction = func;
+			ctx->m_currentFunction = func;
+			ctx->m_argumentsSize   = argSize;
+			ctx->m_returnValueSize = 0;
+
+			asDWORD * const origSp = ctx->m_regs.stackPointer;
+			const asUINT origIdx   = ctx->m_stackIndex;
+			ctx->m_originalStackPointer = origSp;
+			ctx->m_originalStackIndex   = origIdx;
+
+			asDWORD * const fp = origSp - argSize;
+			ctx->m_regs.stackFramePointer = fp;
+
+			const bool isScriptObj = (func->objectType->flags & asOBJ_SCRIPT_OBJECT) != 0;
+			if( isScriptObj )
+				static_cast<asCScriptObject*>(object)->AddRef();
+			if( statsApi != 0 )
+				param1Type->beh.fastAddRef(statsApi);
+			*(asPWORD*)&fp[0] = (asPWORD)object;
+			*(float*)&fp[AS_PTR_SIZE] = cr;
+			*(asPWORD*)&fp[AS_PTR_SIZE + 1] = (asPWORD)statsApi;
+			fp[2 * AS_PTR_SIZE + 1] = hullSize;
+
+			const asUINT offsetLen = func->fastHeapLocalCount;
+			if( offsetLen )
+			{
+				const int *offsetPtr = func->scriptData->heapLocalOffsets.AddressOf();
+				for( asUINT n = 0; n < offsetLen; ++n )
+					*(asPWORD*)&fp[-offsetPtr[n]] = 0;
+			}
+			ctx->m_regs.stackPointer   = fp - func->fastVariableSpace;
+			ctx->m_regs.programPointer = func->fastByteCode;
+			ctx->m_status              = asEXECUTION_ACTIVE;
+
+			asCThreadLocalData *tld = asPushActiveContext(ctx);
+			if( tld->activeContexts.GetLength() > engine->ep.maxNestedCalls )
+				ctx->SetInternalException(TXT_TOO_MANY_NESTED_CALLS);
+
+			const asUINT gcPreObjects = engine->ep.autoGarbageCollect ? engine->gc->GetCurrentObjectCountFast() : 0;
+
+			if( ctx->m_status == asEXECUTION_ACTIVE )
+			{
+				entryFn(&ctx->m_regs, 0);
+				if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+					ctx->CleanStack(true);
+			}
+			while( ctx->m_status == asEXECUTION_ACTIVE )
+			{
+				if( !(ctx->m_currentFunction->scriptData->nativeMachineFunction &&
+				      TryNativeInstructionBody(ctx, ctx->m_regs.programPointer, ctx->m_regs.stackPointer, ctx->m_regs.stackFramePointer)) )
+				{
+					ctx->ExecuteNextInterpreted();
+				}
+				if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+					ctx->CleanStack(true);
+			}
+
+			if( ctx->m_lineCallback )
+			{
+				ctx->CallLineCallback();
+				ctx->m_regs.doProcessSuspend = true;
+			}
+			else
+				ctx->m_regs.doProcessSuspend = false;
+			ctx->m_doSuspend = false;
+
+			RunFastAutoGcStep(engine, gcPreObjects);
+
+			asPopActiveContext(tld, ctx);
+
+			if( ctx->m_status == asEXECUTION_FINISHED )
+			{
+				ctx->m_regs.objectType = 0;
+				if( ctx->m_regs.objectRegister )
+					ctx->CleanReturnObject();
+				if( isScriptObj )
+				{
+					asCScriptObject *so = *(asCScriptObject**)&fp[0];
+					if( so ) so->Release();
+				}
+				func->Release();
+				ctx->m_regs.stackPointer      = origSp;
+				if( ctx->m_stackIndex != origIdx )
+				{
+					ctx->m_stackIndex = origIdx;
+					ctx->SyncFastStackLimit();
+				}
+				ctx->m_initialFunction        = 0;
+				ctx->m_currentFunction        = 0;
+				ctx->m_regs.programPointer    = 0;
+				ctx->m_regs.stackFramePointer = 0;
+				ctx->m_status                 = asEXECUTION_UNINITIALIZED;
+				return asEXECUTION_FINISHED;
+			}
+			if( ctx->m_doAbort )
+			{
+				ctx->m_doAbort = false;
+				ctx->m_status  = asEXECUTION_ABORTED;
+				return asEXECUTION_ABORTED;
+			}
+			if( ctx->m_status == asEXECUTION_SUSPENDED )
+				return asEXECUTION_SUSPENDED;
+			if( ctx->m_status == asEXECUTION_EXCEPTION )
+				return asEXECUTION_EXCEPTION;
+			return asERROR;
+		}
+	}
+
+	int r = ctx->Prepare(function);
+	if( r >= 0 ) r = ctx->SetObject(object);
+	if( r >= 0 ) r = ctx->SetArgFloat(0, cr);
+	if( r >= 0 ) r = ctx->SetArgObject(1, statsApi);
+	if( r >= 0 ) r = ctx->SetArgDWord(2, hullSize);
+	if( r >= 0 ) r = ctx->Execute();
+	return r;
+}
+
+// Starsector 定制：零虚调用执行 void applyEffectsBeforeShipCreation(HullSize, MutableShipStatsAPI@, const string &in)。
+int asExecuteApplyEffectsBeforeShipCreationFast(asIScriptContext *context, asIScriptFunction *function, void *object,
+                                                asDWORD hullSize, void *statsApi, void *idString)
+{
+	auto *ctx = static_cast<asCContext*>(context);
+	auto *func = reinterpret_cast<asCScriptFunction*>(function);
+	if( ctx == 0 || func == 0 || object == 0 )
+		return asINVALID_ARG;
+
+	asCScriptEngine *engine = ctx->m_engine;
+	asJITFunction const entryFn = func->fastEntry0;
+	constexpr int argSize = 3 * AS_PTR_SIZE + 1;
+	if( ctx->m_status == asEXECUTION_UNINITIALIZED &&
+	    ctx->m_initialFunction == 0 &&
+	    !ctx->m_lineCallback &&
+	    engine != 0 && engine->isPrepared && engine == func->engine &&
+	    entryFn != 0 &&
+	    func->objectType != 0 &&
+	    func->returnType.GetTokenType() == ttVoid &&
+	    func->parameterTypes.GetLength() == 3 &&
+	    !func->parameterTypes[0].IsObject() && !func->parameterTypes[0].IsReference() &&
+	    func->parameterTypes[0].GetSizeInMemoryBytes() == 4 &&
+	    func->parameterTypes[1].IsObjectHandle() && !func->parameterTypes[1].IsReference() &&
+	    func->parameterTypes[2].IsReference() && func->parameterTypes[2].IsObject() &&
+	    ctx->m_stackBlocks.GetLength() > 0 &&
+	    ctx->m_callStack.GetCapacity() >= engine->ep.initCallStackSize &&
+	    ctx->m_regs.stackPointer - (argSize + func->fastStackNeeded + RESERVE_STACK) >= ctx->m_stackBlocks[ctx->m_stackIndex] )
+	{
+		asCObjectType *param1Type = CastToObjectType(func->parameterTypes[1].GetTypeInfo());
+		if( param1Type != 0 && (statsApi == 0 || (param1Type->referenceResolver == 0 && param1Type->beh.fastAddRef != 0)) )
+		{
+			if( ctx->m_exceptionFunction != 0 || ctx->m_exceptionLine != -1 )
+				ctx->ClearException();
+			if( ctx->m_fastStackLimit == asCContext::InvalidFastStackLimit() ) ctx->SyncFastStackLimit();
+			if( ctx->m_fastCallStackLimit == 0 ) ctx->SyncFastCallStackLimit();
+			ctx->m_doAbort                = false;
+			ctx->m_doSuspend              = false;
+			ctx->m_regs.doProcessSuspend  = false;
+			ctx->m_externalSuspendRequest = false;
+
+			func->AddRef();
+			ctx->m_initialFunction = func;
+			ctx->m_currentFunction = func;
+			ctx->m_argumentsSize   = argSize;
+			ctx->m_returnValueSize = 0;
+
+			asDWORD * const origSp = ctx->m_regs.stackPointer;
+			const asUINT origIdx   = ctx->m_stackIndex;
+			ctx->m_originalStackPointer = origSp;
+			ctx->m_originalStackIndex   = origIdx;
+
+			asDWORD * const fp = origSp - argSize;
+			ctx->m_regs.stackFramePointer = fp;
+
+			const bool isScriptObj = (func->objectType->flags & asOBJ_SCRIPT_OBJECT) != 0;
+			if( isScriptObj )
+				static_cast<asCScriptObject*>(object)->AddRef();
+			if( statsApi != 0 )
+				param1Type->beh.fastAddRef(statsApi);
+			*(asPWORD*)&fp[0] = (asPWORD)object;
+			fp[AS_PTR_SIZE] = hullSize;
+			*(asPWORD*)&fp[AS_PTR_SIZE + 1] = (asPWORD)statsApi;
+			*(asPWORD*)&fp[2 * AS_PTR_SIZE + 1] = (asPWORD)idString;
+
+			const asUINT offsetLen = func->fastHeapLocalCount;
+			if( offsetLen )
+			{
+				const int *offsetPtr = func->scriptData->heapLocalOffsets.AddressOf();
+				for( asUINT n = 0; n < offsetLen; ++n )
+					*(asPWORD*)&fp[-offsetPtr[n]] = 0;
+			}
+			ctx->m_regs.stackPointer   = fp - func->fastVariableSpace;
+			ctx->m_regs.programPointer = func->fastByteCode;
+			ctx->m_status              = asEXECUTION_ACTIVE;
+
+			asCThreadLocalData *tld = asPushActiveContext(ctx);
+			if( tld->activeContexts.GetLength() > engine->ep.maxNestedCalls )
+				ctx->SetInternalException(TXT_TOO_MANY_NESTED_CALLS);
+
+			const asUINT gcPreObjects = engine->ep.autoGarbageCollect ? engine->gc->GetCurrentObjectCountFast() : 0;
+
+			if( ctx->m_status == asEXECUTION_ACTIVE )
+			{
+				entryFn(&ctx->m_regs, 0);
+				if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+					ctx->CleanStack(true);
+			}
+			while( ctx->m_status == asEXECUTION_ACTIVE )
+			{
+				if( !(ctx->m_currentFunction->scriptData->nativeMachineFunction &&
+				      TryNativeInstructionBody(ctx, ctx->m_regs.programPointer, ctx->m_regs.stackPointer, ctx->m_regs.stackFramePointer)) )
+				{
+					ctx->ExecuteNextInterpreted();
+				}
+				if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+					ctx->CleanStack(true);
+			}
+
+			if( ctx->m_lineCallback )
+			{
+				ctx->CallLineCallback();
+				ctx->m_regs.doProcessSuspend = true;
+			}
+			else
+				ctx->m_regs.doProcessSuspend = false;
+			ctx->m_doSuspend = false;
+
+			RunFastAutoGcStep(engine, gcPreObjects);
+
+			asPopActiveContext(tld, ctx);
+
+			if( ctx->m_status == asEXECUTION_FINISHED )
+			{
+				ctx->m_regs.objectType = 0;
+				if( ctx->m_regs.objectRegister )
+					ctx->CleanReturnObject();
+				if( isScriptObj )
+				{
+					asCScriptObject *so = *(asCScriptObject**)&fp[0];
+					if( so ) so->Release();
+				}
+				func->Release();
+				ctx->m_regs.stackPointer      = origSp;
+				if( ctx->m_stackIndex != origIdx )
+				{
+					ctx->m_stackIndex = origIdx;
+					ctx->SyncFastStackLimit();
+				}
+				ctx->m_initialFunction        = 0;
+				ctx->m_currentFunction        = 0;
+				ctx->m_regs.programPointer    = 0;
+				ctx->m_regs.stackFramePointer = 0;
+				ctx->m_status                 = asEXECUTION_UNINITIALIZED;
+				return asEXECUTION_FINISHED;
+			}
+			if( ctx->m_doAbort )
+			{
+				ctx->m_doAbort = false;
+				ctx->m_status  = asEXECUTION_ABORTED;
+				return asEXECUTION_ABORTED;
+			}
+			if( ctx->m_status == asEXECUTION_SUSPENDED )
+				return asEXECUTION_SUSPENDED;
+			if( ctx->m_status == asEXECUTION_EXCEPTION )
+				return asEXECUTION_EXCEPTION;
+			return asERROR;
+		}
+	}
+
+	int r = ctx->Prepare(function);
+	if( r >= 0 ) r = ctx->SetObject(object);
+	if( r >= 0 ) r = ctx->SetArgDWord(0, hullSize);
+	if( r >= 0 ) r = ctx->SetArgObject(1, statsApi);
+	if( r >= 0 ) r = ctx->SetArgObject(2, idString);
+	if( r >= 0 ) r = ctx->Execute();
+	return r;
+}
+
+// Starsector 定制：零虚调用执行无参 void 成员脚本方法（如 Industry.apply()/unapply()）。
+int asExecuteNoArgVoidFast(asIScriptContext *context, asIScriptFunction *function, void *object)
+{
+	auto *ctx = static_cast<asCContext*>(context);
+	auto *func = reinterpret_cast<asCScriptFunction*>(function);
+	if( ctx == 0 || func == 0 || object == 0 )
+		return asINVALID_ARG;
+
+	asCScriptEngine *engine = ctx->m_engine;
+	asJITFunction const entryFn = func->fastEntry0;
+	constexpr int argSize = AS_PTR_SIZE;
+	if( ctx->m_status == asEXECUTION_UNINITIALIZED &&
+	    ctx->m_initialFunction == 0 &&
+	    !ctx->m_lineCallback &&
+	    engine != 0 && engine->isPrepared && engine == func->engine &&
+	    entryFn != 0 &&
+	    func->objectType != 0 &&
+	    func->returnType.GetTokenType() == ttVoid &&
+	    func->parameterTypes.GetLength() == 0 &&
+	    ctx->m_stackBlocks.GetLength() > 0 &&
+	    ctx->m_callStack.GetCapacity() >= engine->ep.initCallStackSize &&
+	    ctx->m_regs.stackPointer - (argSize + func->fastStackNeeded + RESERVE_STACK) >= ctx->m_stackBlocks[ctx->m_stackIndex] )
+	{
+		if( ctx->m_exceptionFunction != 0 || ctx->m_exceptionLine != -1 )
+			ctx->ClearException();
+		if( ctx->m_fastStackLimit == asCContext::InvalidFastStackLimit() ) ctx->SyncFastStackLimit();
+		if( ctx->m_fastCallStackLimit == 0 ) ctx->SyncFastCallStackLimit();
+		ctx->m_doAbort                = false;
+		ctx->m_doSuspend              = false;
+		ctx->m_regs.doProcessSuspend  = false;
+		ctx->m_externalSuspendRequest = false;
+
+		func->AddRef();
+		ctx->m_initialFunction = func;
+		ctx->m_currentFunction = func;
+		ctx->m_argumentsSize   = argSize;
+		ctx->m_returnValueSize = 0;
+
+		asDWORD * const origSp = ctx->m_regs.stackPointer;
+		const asUINT origIdx   = ctx->m_stackIndex;
+		ctx->m_originalStackPointer = origSp;
+		ctx->m_originalStackIndex   = origIdx;
+
+		asDWORD * const fp = origSp - argSize;
+		ctx->m_regs.stackFramePointer = fp;
+
+		const bool isScriptObj = (func->objectType->flags & asOBJ_SCRIPT_OBJECT) != 0;
+		if( isScriptObj )
+			static_cast<asCScriptObject*>(object)->AddRef();
+		*(asPWORD*)&fp[0] = (asPWORD)object;
+
+		const asUINT offsetLen = func->fastHeapLocalCount;
+		if( offsetLen )
+		{
+			const int *offsetPtr = func->scriptData->heapLocalOffsets.AddressOf();
+			for( asUINT n = 0; n < offsetLen; ++n )
+				*(asPWORD*)&fp[-offsetPtr[n]] = 0;
+		}
+		ctx->m_regs.stackPointer   = fp - func->fastVariableSpace;
+		ctx->m_regs.programPointer = func->fastByteCode;
+		ctx->m_status              = asEXECUTION_ACTIVE;
+
+		asCThreadLocalData *tld = asPushActiveContext(ctx);
+		if( tld->activeContexts.GetLength() > engine->ep.maxNestedCalls )
+			ctx->SetInternalException(TXT_TOO_MANY_NESTED_CALLS);
+
+		const asUINT gcPreObjects = engine->ep.autoGarbageCollect ? engine->gc->GetCurrentObjectCountFast() : 0;
+
+		if( ctx->m_status == asEXECUTION_ACTIVE )
+		{
+			entryFn(&ctx->m_regs, 0);
+			if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+				ctx->CleanStack(true);
+		}
+		while( ctx->m_status == asEXECUTION_ACTIVE )
+		{
+			if( !(ctx->m_currentFunction->scriptData->nativeMachineFunction &&
+			      TryNativeInstructionBody(ctx, ctx->m_regs.programPointer, ctx->m_regs.stackPointer, ctx->m_regs.stackFramePointer)) )
+			{
+				ctx->ExecuteNextInterpreted();
+			}
+			if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+				ctx->CleanStack(true);
+		}
+
+		if( ctx->m_lineCallback )
+		{
+			ctx->CallLineCallback();
+			ctx->m_regs.doProcessSuspend = true;
+		}
+		else
+			ctx->m_regs.doProcessSuspend = false;
+		ctx->m_doSuspend = false;
+
+		RunFastAutoGcStep(engine, gcPreObjects);
+
+		asPopActiveContext(tld, ctx);
+
+		if( ctx->m_status == asEXECUTION_FINISHED )
+		{
+			ctx->m_regs.objectType = 0;
+			if( ctx->m_regs.objectRegister )
+				ctx->CleanReturnObject();
+			if( isScriptObj )
+			{
+				asCScriptObject *so = *(asCScriptObject**)&fp[0];
+				if( so ) so->Release();
+			}
+			func->Release();
+			ctx->m_regs.stackPointer      = origSp;
+			if( ctx->m_stackIndex != origIdx )
+			{
+				ctx->m_stackIndex = origIdx;
+				ctx->SyncFastStackLimit();
+			}
+			ctx->m_initialFunction        = 0;
+			ctx->m_currentFunction        = 0;
+			ctx->m_regs.programPointer    = 0;
+			ctx->m_regs.stackFramePointer = 0;
+			ctx->m_status                 = asEXECUTION_UNINITIALIZED;
+			return asEXECUTION_FINISHED;
+		}
+		if( ctx->m_doAbort )
+		{
+			ctx->m_doAbort = false;
+			ctx->m_status  = asEXECUTION_ABORTED;
+			return asEXECUTION_ABORTED;
+		}
+		if( ctx->m_status == asEXECUTION_SUSPENDED )
+			return asEXECUTION_SUSPENDED;
+		if( ctx->m_status == asEXECUTION_EXCEPTION )
+			return asEXECUTION_EXCEPTION;
+		return asERROR;
+	}
+
+	int r = ctx->Prepare(function);
+	if( r >= 0 ) r = ctx->SetObject(object);
+	if( r >= 0 ) r = ctx->Execute();
+	return r;
+}
+
+// Starsector 定制：零虚调用执行 bool fn(asDWORD) 成员脚本方法（如 Terrain.hasAIFlag(TerrainAIFlags)）。
+int asExecuteDWordBoolFast(asIScriptContext *context, asIScriptFunction *function, void *object, asDWORD arg0, bool *outValue)
+{
+	auto *ctx = static_cast<asCContext*>(context);
+	auto *func = reinterpret_cast<asCScriptFunction*>(function);
+	if( ctx == 0 || func == 0 || object == 0 || outValue == 0 )
+		return asINVALID_ARG;
+
+	asCScriptEngine *engine = ctx->m_engine;
+	asJITFunction const entryFn = func->fastEntry0;
+	constexpr int argSize = AS_PTR_SIZE + 1;
+	if( ctx->m_status == asEXECUTION_UNINITIALIZED &&
+	    ctx->m_initialFunction == 0 &&
+	    !ctx->m_lineCallback &&
+	    engine != 0 && engine->isPrepared && engine == func->engine &&
+	    entryFn != 0 &&
+	    func->objectType != 0 &&
+	    func->returnType.GetTokenType() == ttBool && !func->returnType.IsReference() &&
+	    func->parameterTypes.GetLength() == 1 &&
+	    !func->parameterTypes[0].IsObject() && !func->parameterTypes[0].IsReference() &&
+	    func->parameterTypes[0].GetSizeInMemoryBytes() == 4 &&
+	    ctx->m_stackBlocks.GetLength() > 0 &&
+	    ctx->m_callStack.GetCapacity() >= engine->ep.initCallStackSize &&
+	    ctx->m_regs.stackPointer - (argSize + func->fastStackNeeded + RESERVE_STACK) >= ctx->m_stackBlocks[ctx->m_stackIndex] )
+	{
+		if( ctx->m_exceptionFunction != 0 || ctx->m_exceptionLine != -1 )
+			ctx->ClearException();
+		if( ctx->m_fastStackLimit == asCContext::InvalidFastStackLimit() ) ctx->SyncFastStackLimit();
+		if( ctx->m_fastCallStackLimit == 0 ) ctx->SyncFastCallStackLimit();
+		ctx->m_doAbort                = false;
+		ctx->m_doSuspend              = false;
+		ctx->m_regs.doProcessSuspend  = false;
+		ctx->m_externalSuspendRequest = false;
+
+		func->AddRef();
+		ctx->m_initialFunction = func;
+		ctx->m_currentFunction = func;
+		ctx->m_argumentsSize   = argSize;
+		ctx->m_returnValueSize = 0;
+
+		asDWORD * const origSp = ctx->m_regs.stackPointer;
+		const asUINT origIdx   = ctx->m_stackIndex;
+		ctx->m_originalStackPointer = origSp;
+		ctx->m_originalStackIndex   = origIdx;
+
+		asDWORD * const fp = origSp - argSize;
+		ctx->m_regs.stackFramePointer = fp;
+
+		const bool isScriptObj = (func->objectType->flags & asOBJ_SCRIPT_OBJECT) != 0;
+		if( isScriptObj )
+			static_cast<asCScriptObject*>(object)->AddRef();
+		*(asPWORD*)&fp[0] = (asPWORD)object;
+		fp[AS_PTR_SIZE] = arg0;
+
+		const asUINT offsetLen = func->fastHeapLocalCount;
+		if( offsetLen )
+		{
+			const int *offsetPtr = func->scriptData->heapLocalOffsets.AddressOf();
+			for( asUINT n = 0; n < offsetLen; ++n )
+				*(asPWORD*)&fp[-offsetPtr[n]] = 0;
+		}
+		ctx->m_regs.stackPointer   = fp - func->fastVariableSpace;
+		ctx->m_regs.programPointer = func->fastByteCode;
+		ctx->m_status              = asEXECUTION_ACTIVE;
+
+		asCThreadLocalData *tld = asPushActiveContext(ctx);
+		if( tld->activeContexts.GetLength() > engine->ep.maxNestedCalls )
+			ctx->SetInternalException(TXT_TOO_MANY_NESTED_CALLS);
+
+		const asUINT gcPreObjects = engine->ep.autoGarbageCollect ? engine->gc->GetCurrentObjectCountFast() : 0;
+
+		if( ctx->m_status == asEXECUTION_ACTIVE )
+		{
+			entryFn(&ctx->m_regs, 0);
+			if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+				ctx->CleanStack(true);
+		}
+		while( ctx->m_status == asEXECUTION_ACTIVE )
+		{
+			if( !(ctx->m_currentFunction->scriptData->nativeMachineFunction &&
+			      TryNativeInstructionBody(ctx, ctx->m_regs.programPointer, ctx->m_regs.stackPointer, ctx->m_regs.stackFramePointer)) )
+			{
+				ctx->ExecuteNextInterpreted();
+			}
+			if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+				ctx->CleanStack(true);
+		}
+
+		if( ctx->m_lineCallback )
+		{
+			ctx->CallLineCallback();
+			ctx->m_regs.doProcessSuspend = true;
+		}
+		else
+			ctx->m_regs.doProcessSuspend = false;
+		ctx->m_doSuspend = false;
+
+		RunFastAutoGcStep(engine, gcPreObjects);
+
+		asPopActiveContext(tld, ctx);
+
+		if( ctx->m_status == asEXECUTION_FINISHED )
+		{
+			*outValue = (*(asBYTE*)&ctx->m_regs.valueRegister) != 0;
+			ctx->m_regs.objectType = 0;
+			if( ctx->m_regs.objectRegister )
+				ctx->CleanReturnObject();
+			if( isScriptObj )
+			{
+				asCScriptObject *so = *(asCScriptObject**)&fp[0];
+				if( so ) so->Release();
+			}
+			func->Release();
+			ctx->m_regs.stackPointer      = origSp;
+			if( ctx->m_stackIndex != origIdx )
+			{
+				ctx->m_stackIndex = origIdx;
+				ctx->SyncFastStackLimit();
+			}
+			ctx->m_initialFunction        = 0;
+			ctx->m_currentFunction        = 0;
+			ctx->m_regs.programPointer    = 0;
+			ctx->m_regs.stackFramePointer = 0;
+			ctx->m_status                 = asEXECUTION_UNINITIALIZED;
+			return asEXECUTION_FINISHED;
+		}
+		if( ctx->m_doAbort )
+		{
+			ctx->m_doAbort = false;
+			ctx->m_status  = asEXECUTION_ABORTED;
+			return asEXECUTION_ABORTED;
+		}
+		if( ctx->m_status == asEXECUTION_SUSPENDED )
+			return asEXECUTION_SUSPENDED;
+		if( ctx->m_status == asEXECUTION_EXCEPTION )
+			return asEXECUTION_EXCEPTION;
+		return asERROR;
+	}
+
+	int r = ctx->Prepare(function);
+	if( r >= 0 ) r = ctx->SetObject(object);
+	if( r >= 0 ) r = ctx->SetArgDWord(0, arg0);
+	if( r >= 0 ) r = ctx->Execute();
+	if( r == asEXECUTION_FINISHED )
+		*outValue = ctx->GetReturnByte() != 0;
+	return r;
+}
+
+// Starsector 定制：零虚调用执行 bool fn(asDWORD, Obj@) 成员脚本方法（如 Terrain.hasAIFlag(TerrainAIFlags, CampaignFleetAPI@)）。
+int asExecuteDWordObjBoolFast(asIScriptContext *context, asIScriptFunction *function, void *object, asDWORD arg0, void *arg1, bool *outValue)
+{
+	auto *ctx = static_cast<asCContext*>(context);
+	auto *func = reinterpret_cast<asCScriptFunction*>(function);
+	if( ctx == 0 || func == 0 || object == 0 || outValue == 0 )
+		return asINVALID_ARG;
+
+	asCScriptEngine *engine = ctx->m_engine;
+	asJITFunction const entryFn = func->fastEntry0;
+	constexpr int argSize = 2 * AS_PTR_SIZE + 1;
+	if( ctx->m_status == asEXECUTION_UNINITIALIZED &&
+	    ctx->m_initialFunction == 0 &&
+	    !ctx->m_lineCallback &&
+	    engine != 0 && engine->isPrepared && engine == func->engine &&
+	    entryFn != 0 &&
+	    func->objectType != 0 &&
+	    func->returnType.GetTokenType() == ttBool && !func->returnType.IsReference() &&
+	    func->parameterTypes.GetLength() == 2 &&
+	    !func->parameterTypes[0].IsObject() && !func->parameterTypes[0].IsReference() &&
+	    func->parameterTypes[0].GetSizeInMemoryBytes() == 4 &&
+	    func->parameterTypes[1].IsObjectHandle() && !func->parameterTypes[1].IsReference() &&
+	    ctx->m_stackBlocks.GetLength() > 0 &&
+	    ctx->m_callStack.GetCapacity() >= engine->ep.initCallStackSize &&
+	    ctx->m_regs.stackPointer - (argSize + func->fastStackNeeded + RESERVE_STACK) >= ctx->m_stackBlocks[ctx->m_stackIndex] )
+	{
+		asCObjectType *param1Type = CastToObjectType(func->parameterTypes[1].GetTypeInfo());
+		if( param1Type != 0 && (arg1 == 0 || (param1Type->referenceResolver == 0 && param1Type->beh.fastAddRef != 0)) )
+		{
+			if( ctx->m_exceptionFunction != 0 || ctx->m_exceptionLine != -1 )
+				ctx->ClearException();
+			if( ctx->m_fastStackLimit == asCContext::InvalidFastStackLimit() ) ctx->SyncFastStackLimit();
+			if( ctx->m_fastCallStackLimit == 0 ) ctx->SyncFastCallStackLimit();
+			ctx->m_doAbort                = false;
+			ctx->m_doSuspend              = false;
+			ctx->m_regs.doProcessSuspend  = false;
+			ctx->m_externalSuspendRequest = false;
+
+			func->AddRef();
+			ctx->m_initialFunction = func;
+			ctx->m_currentFunction = func;
+			ctx->m_argumentsSize   = argSize;
+			ctx->m_returnValueSize = 0;
+
+			asDWORD * const origSp = ctx->m_regs.stackPointer;
+			const asUINT origIdx   = ctx->m_stackIndex;
+			ctx->m_originalStackPointer = origSp;
+			ctx->m_originalStackIndex   = origIdx;
+
+			asDWORD * const fp = origSp - argSize;
+			ctx->m_regs.stackFramePointer = fp;
+
+			const bool isScriptObj = (func->objectType->flags & asOBJ_SCRIPT_OBJECT) != 0;
+			if( isScriptObj )
+				static_cast<asCScriptObject*>(object)->AddRef();
+			if( arg1 != 0 )
+				param1Type->beh.fastAddRef(arg1);
+			*(asPWORD*)&fp[0] = (asPWORD)object;
+			fp[AS_PTR_SIZE] = arg0;
+			*(asPWORD*)&fp[AS_PTR_SIZE + 1] = (asPWORD)arg1;
+
+			const asUINT offsetLen = func->fastHeapLocalCount;
+			if( offsetLen )
+			{
+				const int *offsetPtr = func->scriptData->heapLocalOffsets.AddressOf();
+				for( asUINT n = 0; n < offsetLen; ++n )
+					*(asPWORD*)&fp[-offsetPtr[n]] = 0;
+			}
+			ctx->m_regs.stackPointer   = fp - func->fastVariableSpace;
+			ctx->m_regs.programPointer = func->fastByteCode;
+			ctx->m_status              = asEXECUTION_ACTIVE;
+
+			asCThreadLocalData *tld = asPushActiveContext(ctx);
+			if( tld->activeContexts.GetLength() > engine->ep.maxNestedCalls )
+				ctx->SetInternalException(TXT_TOO_MANY_NESTED_CALLS);
+
+			const asUINT gcPreObjects = engine->ep.autoGarbageCollect ? engine->gc->GetCurrentObjectCountFast() : 0;
+
+			if( ctx->m_status == asEXECUTION_ACTIVE )
+			{
+				entryFn(&ctx->m_regs, 0);
+				if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+					ctx->CleanStack(true);
+			}
+			while( ctx->m_status == asEXECUTION_ACTIVE )
+			{
+				if( !(ctx->m_currentFunction->scriptData->nativeMachineFunction &&
+				      TryNativeInstructionBody(ctx, ctx->m_regs.programPointer, ctx->m_regs.stackPointer, ctx->m_regs.stackFramePointer)) )
+				{
+					ctx->ExecuteNextInterpreted();
+				}
+				if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
+					ctx->CleanStack(true);
+			}
+
+			if( ctx->m_lineCallback )
+			{
+				ctx->CallLineCallback();
+				ctx->m_regs.doProcessSuspend = true;
+			}
+			else
+				ctx->m_regs.doProcessSuspend = false;
+			ctx->m_doSuspend = false;
+
+			RunFastAutoGcStep(engine, gcPreObjects);
+
+			asPopActiveContext(tld, ctx);
+
+			if( ctx->m_status == asEXECUTION_FINISHED )
+			{
+				*outValue = (*(asBYTE*)&ctx->m_regs.valueRegister) != 0;
+				ctx->m_regs.objectType = 0;
+				if( ctx->m_regs.objectRegister )
+					ctx->CleanReturnObject();
+				if( isScriptObj )
+				{
+					asCScriptObject *so = *(asCScriptObject**)&fp[0];
+					if( so ) so->Release();
+				}
+				func->Release();
+				ctx->m_regs.stackPointer      = origSp;
+				if( ctx->m_stackIndex != origIdx )
+				{
+					ctx->m_stackIndex = origIdx;
+					ctx->SyncFastStackLimit();
+				}
+				ctx->m_initialFunction        = 0;
+				ctx->m_currentFunction        = 0;
+				ctx->m_regs.programPointer    = 0;
+				ctx->m_regs.stackFramePointer = 0;
+				ctx->m_status                 = asEXECUTION_UNINITIALIZED;
+				return asEXECUTION_FINISHED;
+			}
+			if( ctx->m_doAbort )
+			{
+				ctx->m_doAbort = false;
+				ctx->m_status  = asEXECUTION_ABORTED;
+				return asEXECUTION_ABORTED;
+			}
+			if( ctx->m_status == asEXECUTION_SUSPENDED )
+				return asEXECUTION_SUSPENDED;
+			if( ctx->m_status == asEXECUTION_EXCEPTION )
+				return asEXECUTION_EXCEPTION;
+			return asERROR;
+		}
+	}
+
+	int r = ctx->Prepare(function);
+	if( r >= 0 ) r = ctx->SetObject(object);
+	if( r >= 0 ) r = ctx->SetArgDWord(0, arg0);
+	if( r >= 0 ) r = ctx->SetArgObject(1, arg1);
+	if( r >= 0 ) r = ctx->Execute();
+	if( r == asEXECUTION_FINISHED )
+		*outValue = ctx->GetReturnByte() != 0;
+	return r;
+}
+
+AS_API asIScriptFunction *asCanRunNativeBridgeEntry0(const asSVMRegisters *registers, asPWORD entry, asIScriptEngine **outEngine)
+{
+	if( entry != 0 || registers == 0 ) return 0;
+	auto *ctx = static_cast<asCContext*>(registers->ctx);
+	if( ctx->m_regs.doProcessSuspend || IsCurrentNativeByteCodeExposed(ctx->m_currentFunction) ) return 0;
+	if( outEngine != 0 ) *outEngine = ctx->m_engine;
+	return ctx->m_currentFunction;
+}
+
+AS_API void asFinishNativeReturn(asSVMRegisters *registers, asWORD popWords)
+{
+	auto &ctx = *static_cast<asCContext*>(registers->ctx);
+	const asUINT callLen = ctx.m_callStack.GetLength();
+	if( callLen == 0 || ctx.m_callStack[callLen - CALLSTACK_FRAME_SIZE] == 0 )
+	{
+		ctx.m_status = asEXECUTION_FINISHED;
+		return;
+	}
+	const asUINT newLength = callLen - CALLSTACK_FRAME_SIZE;
+	asPWORD *tmp = ctx.m_callStack.AddressOf() + newLength;
+	ctx.m_regs.stackFramePointer = (asDWORD*)tmp[0];
+	ctx.m_currentFunction        = (asCScriptFunction*)tmp[1];
+	ctx.m_regs.programPointer    = (asDWORD*)tmp[2];
+	ctx.m_regs.stackPointer      = (asDWORD*)tmp[3] + popWords;
+	const asUINT prevStackIndex  = (asUINT)tmp[4];
+	if( ctx.m_stackIndex != prevStackIndex )
+	{
+		ctx.m_stackIndex = prevStackIndex;
+		ctx.SyncFastStackLimit();
+	}
+	ctx.m_callStack.SetLengthNoAllocate(newLength);
+}
+
+AS_API void asFreeNativeValueObject(asIScriptEngine *engine, void *ptr)
+{
+	if( engine != 0 && ptr != 0 )
+		static_cast<asCScriptEngine*>(engine)->CallFree(ptr);
+}
+
+AS_API void asHandleNativeBridgeException(asSVMRegisters *registers)
+{
+	if( registers != 0 )
+		static_cast<asCContext*>(registers->ctx)->HandleAppException();
+}
+
 // internal
 asCScriptFunction *asCContext::GetRealFunc(asCScriptFunction * currentFunction, void ** _This)
 {
@@ -1787,6 +3380,7 @@ int asCContext::PushState()
 
 		// Allocate space for 10 call states at a time to save time
 		m_callStack.AllocateNoConstruct(m_callStack.GetLength() + 10 * CALLSTACK_FRAME_SIZE, true);
+		SyncFastCallStackLimit();
 	}
 
 	// Push the current script function that is calling the system function
@@ -1892,6 +3486,7 @@ int asCContext::PushCallState()
             return asERROR;
         }
         m_callStack.AllocateNoConstruct(oldLength + 10 * CALLSTACK_FRAME_SIZE, true);
+        SyncFastCallStackLimit();
     }
 	m_callStack.SetLengthNoAllocate(oldLength + CALLSTACK_FRAME_SIZE);
 
@@ -1938,6 +3533,7 @@ void asCContext::PopCallState()
 	m_regs.programPointer    = (asDWORD*)s[2];
 	m_regs.stackPointer      = (asDWORD*)s[3];
 	m_stackIndex             = (int)s[4];
+	SyncFastStackLimit();
 
 	// Here we reduce the length, so we can use the faster SetLengtNoAllocate.
 	m_callStack.SetLengthNoAllocate(newLength); 
@@ -2055,6 +3651,7 @@ bool asCContext::ReserveStackSpace(asUINT size)
 
 		m_stackBlocks.PushLast(stack);
 		m_stackIndex = 0;
+		SyncFastStackLimit();
 		m_regs.stackPointer = m_stackBlocks[0] + m_stackBlockSize;
 
 #ifdef WIP_16BYTE_ALIGN
@@ -2115,6 +3712,7 @@ bool asCContext::ReserveStackSpace(asUINT size)
 
 		// Update the stack pointer to point to the new block.
 		// Leave enough room above the stackpointer to copy the arguments from the previous stackblock
+		SyncFastStackLimit();
 		m_regs.stackPointer = m_stackBlocks[m_stackIndex] +
 			                  (m_stackBlockSize<<m_stackIndex) -
 			                  m_currentFunction->GetSpaceNeededForArguments() -
@@ -2317,8 +3915,9 @@ static bool TryNativeInstructionBody(asCContext* context, asDWORD* pc, asDWORD* 
 {
     auto* function = context->m_currentFunction;
     auto* data = function ? function->scriptData : 0;
+    // Starsector 定制：若存在挂起请求或行回调（doProcessSuspend 为真），直接退回解释器以精确触发每条 SUSPEND。
     if( !data || data->nativeEntries.GetLength() == 0 || !data->nativeMachineFunction ||
-        IsNativeByteCodeExposed(data) )
+        IsNativeByteCodeExposed(data) || context->m_regs.doProcessSuspend )
         return false;
     const auto offset = pc - data->byteCode.AddressOf();
     if( offset < 0 || asUINT(offset) >= data->nativeEntries.GetLength() || !data->nativeEntries[asUINT(offset)] )
@@ -2333,11 +3932,12 @@ static bool TryNativeInstructionBody(asCContext* context, asDWORD* pc, asDWORD* 
 bool asExecuteInlineNativeCallee(asCContext *ctx, asUINT callerCallStackLen, asDWORD *expectedReturnPc)
 {
 	if( ctx->m_status != asEXECUTION_ACTIVE ||
+	    ctx->m_regs.doProcessSuspend ||
 	    ctx->m_callStack.GetLength() != callerCallStackLen + CALLSTACK_FRAME_SIZE ||
 	    callerCallStackLen > 48 * CALLSTACK_FRAME_SIZE )
 		return false;
 
-	while( ctx->m_status == asEXECUTION_ACTIVE && ctx->m_callStack.GetLength() > callerCallStackLen )
+	while( ctx->m_status == asEXECUTION_ACTIVE && !ctx->m_regs.doProcessSuspend && ctx->m_callStack.GetLength() > callerCallStackLen )
 	{
 		auto *fn = ctx->m_currentFunction;
 		auto *fnData = fn ? fn->scriptData : 0;
@@ -2351,6 +3951,7 @@ bool asExecuteInlineNativeCallee(asCContext *ctx, asUINT callerCallStackLen, asD
 	}
 
 	if( ctx->m_status != asEXECUTION_ACTIVE ||
+	    ctx->m_regs.doProcessSuspend ||
 	    ctx->m_callStack.GetLength() != callerCallStackLen ||
 	    ctx->m_regs.programPointer != expectedReturnPc )
 		return false;
@@ -6063,7 +7664,11 @@ int asCContext::CallGeneric(asCScriptFunction *descr)
 		// be thrown by the registered function.
 		try
 		{
+#if defined(__GNUC__) || defined(__clang__)
 			if( __builtin_expect(descr->initializationCallback != 0, 0) ) descr->initializationCallback(descr->initializationParameter);
+#else
+			if( descr->initializationCallback != 0 ) descr->initializationCallback(descr->initializationParameter);
+#endif
 			func(&gen);
 		}
 		catch (...)
@@ -6078,7 +7683,11 @@ int asCContext::CallGeneric(asCScriptFunction *descr)
 		m_regs.valueRegister = gen.returnVal;
 		m_regs.objectRegister = gen.objectRegister;
 	};
+#if defined(__GNUC__) || defined(__clang__)
 	if ( __builtin_expect((genericFlags & 2) != 0, 0) )
+#else
+	if ( (genericFlags & 2) != 0 )
+#endif
 	{
 		const asDWORD varArgCount = *args;
 

@@ -160,11 +160,18 @@ struct asSSystemFunctionInterface
 		NSC_OBJ_PTR2_POINTER,
 		NSC_OBJ_PTR_FLOAT_VOID,
 		NSC_OBJ_PTR_UINT_VOID,
-		NSC_CDECL_PTR_UINT_POINTER
+		NSC_CDECL_PTR_UINT_POINTER,
+		NSC_CDECL_PTR2_FLOAT_POINTER,
+		NSC_CDECL_FLOAT2_FLOAT,
+		NSC_CDECL_FLOAT_UINT,
+		NSC_OBJ_PTR_BOOL_FLOAT
 	};
 	ENativeSimpleCall    nativeSimpleCall;
 	bool                 directSimpleCall;
 	asBYTE               directRetDisposition;
+	// Starsector 定制：合并 CALLSYS 热路径的慢分支标志（0x01 虚方法、0x02 cleanArgs、0x04 returnAutoHandle、0x08 initCallback、0x10 returnNeedsResolve）。
+	asBYTE               fastDirectFlags;
+	// Starsector 定制：genericFlags 位掩码（0x01 retOnStack、0x02 variadic、0x04 retHandle、0x08 initCallback、0x10 cleanArgs、0x20 retAutoHandleMode1、0x40 returnNeedsResolve）。
 	asBYTE               genericFlags;
 
 	struct SClean
@@ -174,9 +181,10 @@ struct asSSystemFunctionInterface
 		short off;         // argument offset on the stack
 	};
 	asCArray<SClean>     cleanArgs;
-	// 固定 generic 签名各参数在 AS 栈上的双字偏移与固定类型编号，不保存实参值。
+	// 固定 generic 签名各参数在 AS 栈上的双字偏移、固定类型编号与 inOut/const 标志，不保存实参值。
 	asCArray<int>        genericArgOffsets;
 	asCArray<int>        genericArgFixedTypeIds;
+	asCArray<asDWORD>    genericArgInOutFlags;
 
 	asSSystemFunctionInterface()
 	{ 
@@ -207,12 +215,14 @@ struct asSSystemFunctionInterface
 		nativeSimpleCall    = NSC_NONE;
 		directSimpleCall    = false;
 		directRetDisposition = 0;
+		fastDirectFlags     = 0;
 		genericFlags        = 0;
 
 		paramAutoHandles.SetLength(0);
 		cleanArgs.SetLength(0);
 		genericArgOffsets.SetLength(0);
 		genericArgFixedTypeIds.SetLength(0);
+		genericArgInOutFlags.SetLength(0);
 	}
 
 	asSSystemFunctionInterface &operator=(const asSSystemFunctionInterface &in)
@@ -234,11 +244,13 @@ struct asSSystemFunctionInterface
 		nativeSimpleCall    = in.nativeSimpleCall;
 		directSimpleCall    = in.directSimpleCall;
 		directRetDisposition = in.directRetDisposition;
+		fastDirectFlags     = in.fastDirectFlags;
 		genericFlags        = in.genericFlags;
 
 		cleanArgs           = in.cleanArgs;
 		genericArgOffsets   = in.genericArgOffsets;
 		genericArgFixedTypeIds = in.genericArgFixedTypeIds;
+		genericArgInOutFlags = in.genericArgInOutFlags;
 		paramAutoHandles    = in.paramAutoHandles;
 
 		return *this;

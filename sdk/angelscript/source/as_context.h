@@ -213,6 +213,23 @@ public:
 	asUINT              m_stackIndex;
 	asDWORD            *m_originalStackPointer;
 	asUINT              m_originalStackIndex;
+	// Starsector 定制：预计算当前栈块下界（含 RESERVE_STACK）与调用栈直调上限，压缩 asNativeCallDirect 入口检查。
+	// 空栈时置为哨兵最大地址，使 l_sp - fastStackNeeded >= m_fastStackLimit 自然失败，省去单独判空分支。
+	static inline asDWORD *InvalidFastStackLimit() { return reinterpret_cast<asDWORD*>(~asPWORD(0)); }
+	asDWORD            *m_fastStackLimit = InvalidFastStackLimit();
+	asUINT              m_fastCallStackLimit = 0;
+	inline void SyncFastStackLimit()
+	{
+		m_fastStackLimit = (m_stackIndex < m_stackBlocks.GetLength())
+			? (m_stackBlocks[m_stackIndex] + 2 * AS_PTR_SIZE)
+			: InvalidFastStackLimit();
+	}
+	inline void SyncFastCallStackLimit()
+	{
+		const asUINT cap = m_callStack.GetCapacity();
+		const asUINT maxDirect = 49U * 9U;
+		m_fastCallStackLimit = cap < maxDirect ? cap : maxDirect;
+	}
 
 	// Exception handling
 	bool      m_isStackMemoryNotAllocated;

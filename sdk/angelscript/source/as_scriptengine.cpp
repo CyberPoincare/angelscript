@@ -71,14 +71,7 @@ struct ScriptFunctionLookup
 	asCScriptFunction *function = 0;
 };
 thread_local ScriptFunctionLookup scriptFunctionLookups[4096];
-// 类型槽与函数槽同属本引擎元数据。每个线程只借用已经命中的活类型，卸载时统一失效。
-struct TypeInfoLookup {
-    const asCScriptEngine *engine = 0;
-    asQWORD epoch = 0;
-    int baseId = 0;
-    asCTypeInfo *type = 0;
-};
-thread_local TypeInfoLookup typeInfoLookups[1024];
+// Starsector 定制：GetTypeInfoById 已改为引擎级无锁不可变快照，无需 8192 槽 thread_local 缓存。
 
 struct TypeDeclLookup {
     const asCScriptEngine *engine = 0;
@@ -961,6 +954,11 @@ asCScriptEngine::~asCScriptEngine()
 		WriteMessage("", 0, 0, asMSGTYPE_ERROR, TXT_ENGINE_REF_COUNT_ERROR_DURING_SHUTDOWN);
 
 	typeInfoBySequence.Allocate(0, false);
+	if( TypeInfoSnapshot *activeSnap = fastTypeInfoSnapshot.exchange(0, std::memory_order_acq_rel) )
+		asDELETEARRAY(activeSnap);
+	for( asUINT n = 0; n < retiredTypeInfoSnapshots.GetLength(); ++n )
+		asDELETEARRAY(retiredTypeInfoSnapshots[n]);
+	retiredTypeInfoSnapshots.SetLength(0);
 
 	// First remove what is not used, so that other groups can be deleted safely
 	defaultGroup.RemoveConfiguration(this, true);
@@ -2122,6 +2120,27 @@ int asCScriptEngine::SetObjectReferenceResolver(const char *name, void *(*resolv
 	if( type == 0 || !(type->flags & asOBJ_REF) || (type->flags & asOBJ_SCRIPT_OBJECT) )
 		return asINVALID_TYPE;
 	type->referenceResolver = resolver;
+	// Starsector 定制：同步刷新返回该类型的系统函数 fastDirectFlags(0x10) 与 genericFlags(0x40)。
+	const bool hasResolver = (resolver != 0);
+	for( asUINT n = 0; n < scriptFunctions.GetLength(); ++n )
+	{
+		asCScriptFunction *fn = scriptFunctions[n];
+		if( fn && fn->sysFuncIntf && CastToObjectType(fn->returnType.GetTypeInfo()) == type )
+		{
+			if( hasResolver )
+			{
+				if( fn->sysFuncIntf->directRetDisposition == 2 )
+					fn->sysFuncIntf->fastDirectFlags |= 0x10;
+				if( (fn->sysFuncIntf->genericFlags & 4) != 0 )
+					fn->sysFuncIntf->genericFlags |= 0x40;
+			}
+			else
+			{
+				fn->sysFuncIntf->fastDirectFlags &= asBYTE(~0x10);
+				fn->sysFuncIntf->genericFlags &= asBYTE(~0x40);
+			}
+		}
+	}
 	return asSUCCESS;
 }
 
@@ -4331,6 +4350,7 @@ asCObjectType *asCScriptEngine::GetTemplateInstanceType(asCObjectType *templateT
 	if( scriptFunctions[ot->beh.addref] ) scriptFunctions[ot->beh.addref]->AddRefInternal();
 	ot->beh.release = templateType->beh.release;
 	ot->beh.fastRelease = templateType->beh.fastRelease;
+	ot->beh.fastTryRelease = templateType->beh.fastTryRelease;
 	if( scriptFunctions[ot->beh.release] ) scriptFunctions[ot->beh.release]->AddRefInternal();
 	ot->beh.gcGetRefCount = templateType->beh.gcGetRefCount;
 	ot->beh.fastGcGetRefCount = templateType->beh.fastGcGetRefCount;
@@ -5646,7 +5666,11 @@ int asCScriptEngine::GetTypeIdFromDataType(const asCDataType &dtIn) const
 				typeInfoBySequence.PushLast(0);
 				if( typeInfoBySequence.GetLength() == previous ) break; // 与原表一样，不在分配失败后越界访问
 			}
-			if( sequence < typeInfoBySequence.GetLength() ) typeInfoBySequence[sequence] = ot;
+			if( sequence < typeInfoBySequence.GetLength() )
+			{
+				typeInfoBySequence[sequence] = ot;
+				PublishTypeInfoSlotLocked(sequence, ot);
+			}
 		}
 		RELEASEEXCLUSIVE(engineRWLock);
 	}
@@ -5707,7 +5731,12 @@ void asCScriptEngine::RemoveFromTypeIdMap(asCTypeInfo *type)
 		if( sequence < typeInfoBySequence.GetLength() && typeInfoBySequence[sequence] == type )
 		{
 			typeInfoBySequence[sequence] = 0;
+			PublishTypeInfoSlotLocked(sequence, 0);
 		}
+		if( fastStringTypeId.load(std::memory_order_relaxed) == type->typeId )
+			fastStringTypeId.store(-1, std::memory_order_release);
+		if( fastDictValueTypeId.load(std::memory_order_relaxed) == type->typeId )
+			fastDictValueTypeId.store(-1, std::memory_order_release);
 	}
 	scriptFunctionLookupEpoch.store(nextScriptFunctionLookupEpoch(), std::memory_order_release);
 	RELEASEEXCLUSIVE(engineRWLock);
@@ -7168,29 +7197,71 @@ int asCScriptEngine::DetermineNameAndNamespace(const char *in_name, asSNameSpace
 }
 
 
+void asCScriptEngine::PublishTypeInfoSlotLocked(asUINT sequence, asCTypeInfo *type) const
+{
+	TypeInfoSnapshot *snap = fastTypeInfoSnapshot.load(std::memory_order_relaxed);
+	if( snap && sequence < snap->length )
+	{
+		reinterpret_cast<std::atomic<asCTypeInfo*>*>(&snap->entries[sequence])->store(type, std::memory_order_release);
+		return;
+	}
+	if( !type ) return;
+	asUINT newLen = snap ? snap->length * 2 : 512;
+	while( newLen <= sequence ) newLen *= 2;
+	const size_t bytes = sizeof(TypeInfoSnapshot) + sizeof(asCTypeInfo*) * (newLen - 1);
+	TypeInfoSnapshot *next = reinterpret_cast<TypeInfoSnapshot*>(asNEWARRAY(asBYTE, bytes));
+	if( !next ) return;
+	next->length = newLen;
+	const asUINT copyLen = snap ? snap->length : 0;
+	if( copyLen )
+		memcpy(next->entries, snap->entries, sizeof(asCTypeInfo*) * copyLen);
+	memset(next->entries + copyLen, 0, sizeof(asCTypeInfo*) * (newLen - copyLen));
+	next->entries[sequence] = type;
+	fastTypeInfoSnapshot.store(next, std::memory_order_release);
+	if( snap ) retiredTypeInfoSnapshots.PushLast(snap);
+}
+
 // interface
 asITypeInfo *asCScriptEngine::GetTypeInfoById(int typeId) const
 {
 	if( typeId <= asTYPEID_DOUBLE ) return 0;
 	const int baseId = typeId & (asTYPEID_MASK_OBJECT | asTYPEID_MASK_SEQNBR);
 	const asUINT sequence = asUINT(baseId & asTYPEID_MASK_SEQNBR);
-	TypeInfoLookup &cached = typeInfoLookups[sequence & 1023U];
-	const asQWORD epoch = scriptFunctionLookupEpoch.load(std::memory_order_acquire);
-	if( cached.engine == this && cached.epoch == epoch && cached.baseId == baseId )
-		return cached.type;
-
-	ACQUIRESHARED(engineRWLock);
-	asCTypeInfo *type = sequence < typeInfoBySequence.GetLength() ? typeInfoBySequence[sequence] : 0;
-	if( type && type->typeId == baseId )
+	const TypeInfoSnapshot *snap = fastTypeInfoSnapshot.load(std::memory_order_acquire);
+	if( snap && sequence < snap->length )
 	{
-		cached.engine = this;
-		cached.epoch = scriptFunctionLookupEpoch.load(std::memory_order_relaxed);
-		cached.baseId = baseId;
-		cached.type = type;
+		asCTypeInfo *type = reinterpret_cast<const std::atomic<asCTypeInfo*>*>(&snap->entries[sequence])->load(std::memory_order_acquire);
+		return (type && type->typeId == baseId) ? type : 0;
 	}
-	else type = 0;
-	RELEASESHARED(engineRWLock);
-	return type;
+	return 0;
+}
+
+AS_API void *asGetFastContextPool(const asIScriptEngine *engine)
+{
+	return engine ? static_cast<const asCScriptEngine*>(engine)->fastContextPoolPtr : 0;
+}
+
+AS_API void asSetFastContextPool(asIScriptEngine *engine, void *pool)
+{
+	if( engine )
+		static_cast<asCScriptEngine*>(engine)->fastContextPoolPtr = pool;
+}
+
+AS_API int asGetFastCoreTypeId(const asIScriptEngine *engine, int slot)
+{
+	if( !engine ) return -1;
+	const auto *eng = static_cast<const asCScriptEngine*>(engine);
+	if( slot == 0 ) return eng->fastStringTypeId.load(std::memory_order_acquire);
+	if( slot == 1 ) return eng->fastDictValueTypeId.load(std::memory_order_acquire);
+	return -1;
+}
+
+AS_API void asSetFastCoreTypeId(asIScriptEngine *engine, int slot, int typeId)
+{
+	if( !engine ) return;
+	auto *eng = static_cast<asCScriptEngine*>(engine);
+	if( slot == 0 ) eng->fastStringTypeId.store(typeId, std::memory_order_release);
+	else if( slot == 1 ) eng->fastDictValueTypeId.store(typeId, std::memory_order_release);
 }
 
 // interface

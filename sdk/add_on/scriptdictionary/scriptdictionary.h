@@ -76,9 +76,14 @@ public:
 	struct JavaStringStorage {
 		virtual ~JavaStringStorage() = default;
 		virtual const std::string& GetString() const = 0;
+		virtual void* GetInlineIdentity() const { return objectIdentity.get(); }
 		std::shared_ptr<void> objectIdentity;
 	};
 	CScriptDictValue(asIScriptEngine *engine, int stringTypeId, std::shared_ptr<JavaStringStorage> storage);
+	bool HasJavaStringStorage() const noexcept { return m_sharedJavaString && m_objectIdentity != nullptr; }
+	const std::string* BorrowJavaString() const noexcept {
+		return m_sharedJavaString ? static_cast<const std::string*>(m_valueObj) : nullptr;
+	}
 	std::shared_ptr<JavaStringStorage> GetJavaStringStorage() const {
 		return m_sharedJavaString ? std::static_pointer_cast<JavaStringStorage>(m_objectIdentity) : nullptr;
 	}
@@ -105,7 +110,53 @@ public:
 	const void *GetAddressOfValue() const;
 
 	// Returns the type id of the stored value
-	int  GetTypeId() const;
+	int  GetTypeId() const { return m_typeId; }
+	// Starsector 定制：供原生字节码直联的内联快路径；仅处理无脚本回调、无异常的空/不可变字符串/原始标量情形。
+	bool IsEmptyFast() const noexcept { return m_typeId == 0 && m_objectIdentity == nullptr; }
+	bool IsPureJavaStringFast() const noexcept { return m_sharedJavaString; }
+	bool IsNullFast() const noexcept {
+		return m_typeId == 0 || ((m_typeId & asTYPEID_OBJHANDLE) != 0 && m_valueObj == nullptr);
+	}
+	bool TryDestructFast() noexcept {
+		if (m_typeId == 0 && m_objectIdentity == nullptr) return true;
+		if (m_sharedJavaString) {
+			m_valueObj = nullptr;
+			m_typeId = 0;
+			m_sharedJavaString = false;
+			m_objectIdentity.reset();
+			return true;
+		}
+		if (m_typeId > 0 && m_typeId <= asTYPEID_DOUBLE) {
+			m_valueInt = 0;
+			m_typeId = 0;
+			m_objectIdentity.reset();
+			return true;
+		}
+		return false;
+	}
+	bool TryCopyAssignFast(const CScriptDictValue& src, asIScriptEngine* engine, int stringTypeId) noexcept {
+		if (this == &src) return true;
+		if (src.m_typeId == 0) {
+			if (m_typeId == 0 && m_objectIdentity == nullptr) return true;
+			if (TryDestructFast()) {
+				if (m_engine == nullptr) m_engine = src.m_engine != nullptr ? src.m_engine : engine;
+				return true;
+			}
+			return false;
+		}
+		if (src.m_sharedJavaString && src.m_engine == engine && src.m_typeId == stringTypeId &&
+		    (m_engine == nullptr || m_engine == engine) &&
+		    TryDestructFast()) {
+			m_valueObj = src.m_valueObj;
+			m_engine = engine;
+			m_typeId = stringTypeId;
+			m_borrowedObjectHandle = false;
+			m_sharedJavaString = true;
+			m_objectIdentity = src.m_objectIdentity;
+			return true;
+		}
+		return false;
+	}
 	// Starsector：原生共享拥有者枚举值时使用它实际所属引擎的类型表。
 	asIScriptEngine *GetEngine() const { return m_engine; }
 
@@ -115,8 +166,18 @@ public:
 
 	// 项目定制：宿主将基本值承接为 Java 包装对象时，复制字典值仍保留同一对象身份。
 	// 此元数据不持有 AS 对象；游戏字段和装箱规则由宿主实现。
-	const std::shared_ptr<void>& GetObjectIdentity() const {
-		return m_sharedJavaString ? static_cast<const JavaStringStorage*>(m_objectIdentity.get())->objectIdentity : m_objectIdentity;
+	bool HasObjectIdentity() const noexcept { return m_objectIdentity != nullptr; }
+	const void* GetObjectIdentityAddress() const noexcept {
+		return m_sharedJavaString
+			? static_cast<const JavaStringStorage*>(m_objectIdentity.get())->GetInlineIdentity()
+			: m_objectIdentity.get();
+	}
+	std::shared_ptr<void> GetObjectIdentity() const {
+		if (!m_sharedJavaString) return m_objectIdentity;
+		const auto* storage = static_cast<const JavaStringStorage*>(m_objectIdentity.get());
+		if (storage->objectIdentity) return storage->objectIdentity;
+		if (void* inlineId = storage->GetInlineIdentity()) return std::shared_ptr<void>(m_objectIdentity, inlineId);
+		return {};
 	}
 	void SetObjectIdentity(std::shared_ptr<void> identity) const;
 
@@ -303,6 +364,10 @@ void RegisterScriptDictionary_Native(asIScriptEngine *engine, bool registerValue
 // Use this one instead if native calling conventions
 // are not supported on the target platform
 void RegisterScriptDictionary_Generic(asIScriptEngine *engine, bool registerValueAssignment = true);
+
+// Starsector 定制：供原生字节码指令证明按精确函数地址识别 dictionaryValue 构造/析构。
+void CScriptDictValue_ConstructDirect(CScriptDictValue *self);
+void CScriptDictValue_Destruct(CScriptDictValue *obj);
 
 END_AS_NAMESPACE
 

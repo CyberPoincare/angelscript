@@ -1176,6 +1176,7 @@ void asCScriptFunction::AddReferences()
 			if( var->stackOffset > 0 && var->onHeap && (var->type.IsObject() || var->type.IsFuncdef()) )
 				scriptData->heapLocalOffsets.PushLast(var->stackOffset);
 		}
+		fastHeapLocalCount = scriptData->heapLocalOffsets.GetLength();
 	}
 	// This array will be used to make sure we only add the reference to the same resource once
 	// This is especially important for global variables, as it expects the initialization function
@@ -1749,6 +1750,12 @@ AS_API int asBindNativeByteCode(asIScriptFunction *function, asJITFunction body,
 	data.nativeEntries.SetLength(length);
 	memcpy(data.nativeEntries.AddressOf(), entries, length);
 	data.nativeMachineFunction = body;
+	// Starsector 定制：同步缓存 pc=0 直调入口指针与同缓存行热元数据。
+	script->fastEntry0 = (length > 0 && entries[0] != 0) ? body : 0;
+	script->fastByteCode = script->fastEntry0 ? data.byteCode.AddressOf() : 0;
+	script->fastStackNeeded = data.stackNeeded;
+	script->fastVariableSpace = data.variableSpace;
+	script->fastHeapLocalCount = data.heapLocalOffsets.GetLength();
 	return asSUCCESS;
 }
 
@@ -1760,6 +1767,8 @@ asDWORD *asCScriptFunction::GetByteCode(asUINT *length)
 	if( scriptData == 0 ) return 0;
 	g_anyNativeByteCodeExposed.store(true, std::memory_order_release);
 	scriptData->nativeByteCodeExposed.store(true, std::memory_order_release);
+	fastEntry0 = 0;
+	fastByteCode = 0;
 
 	if( length )
 		*length = (asUINT)scriptData->byteCode.GetLength();
@@ -1776,6 +1785,20 @@ int asCScriptFunction::SetInitializationCallback(void (*callback)(void *), void 
 	if( funcType != asFUNC_SYSTEM ) return asNOT_SUPPORTED;
 	initializationCallback = callback;
 	initializationParameter = parameter;
+	// Starsector 定制：同步更新 fastDirectFlags 与 genericFlags 的 initCallback 位（0x08），保证直接调用路径即时感知初始化回调。
+	if( sysFuncIntf )
+	{
+		if( callback != 0 )
+		{
+			sysFuncIntf->fastDirectFlags |= 0x08;
+			sysFuncIntf->genericFlags |= 0x08;
+		}
+		else
+		{
+			sysFuncIntf->fastDirectFlags &= asBYTE(~0x08);
+			sysFuncIntf->genericFlags &= asBYTE(~0x08);
+		}
+	}
 	return asSUCCESS;
 }
 

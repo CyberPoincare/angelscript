@@ -126,11 +126,10 @@ int asCGarbageCollector::AddScriptObjectToGC(void *obj, asCObjectType *objType)
 	GCAddRef(obj, objType);
 	asSObjTypePair ot = {obj, objType, 0};
 
-	// Invoke the garbage collector to destroy a little garbage as new comes in
-	// This will maintain the number of objects in the GC at a maintainable level without
-	// halting the application, and without burdening the application with manually invoking the 
-	// garbage collector.
-	if( objType->engine->ep.autoGarbageCollect && gcNewObjects.GetLength() )
+	// Starsector 定制：每 16 次新增且新生代达到阈值时成批推进新生代回收与老年代循环扫描，
+	// 消除数千万次逐对象加锁与高频老年代扫描，同时保持堆内存平稳与完整循环回收语义。
+	if( objType->engine->ep.autoGarbageCollect && gcNewObjects.GetLength() >= 16 &&
+	    (addStepCounter.fetch_add(1, std::memory_order_relaxed) & 15u) == 0 )
 	{
 		// If the GC is already processing in another thread, then don't try this again
 		if( gcCollecting.try_lock() )
@@ -144,10 +143,12 @@ int asCGarbageCollector::AddScriptObjectToGC(void *obj, asCObjectType *objType)
 				{
 					IdentifyGarbageWithCyclicRefs();
 					DestroyOldGarbage();
+					IdentifyGarbageWithCyclicRefs();
+					DestroyOldGarbage();
 				}
 
 				int iter = (int)gcNewObjects.GetLength();
-				if( iter > 10 ) iter = 10;
+				if( iter > 32 ) iter = 32;
 				while( iter-- > 0 )
 					DestroyNewGarbage();
 
