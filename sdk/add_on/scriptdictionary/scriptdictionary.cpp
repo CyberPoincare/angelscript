@@ -1031,90 +1031,164 @@ bool CScriptDictValue::Get(void *value, int typeId) const
 			return true;
 		}
 
-		// We know all numbers are stored as either int64 or double, since we register overloaded functions for those
-		// Only bool and enums needs to be treated separately
+		// 项目定制：JavaObjectMap/JavaArrayList 等会按原版精确原始类型（如 float/int32）存入
+		// dictionaryValue，此处统一支持全部数值原语相互转换，避免 opConv(double/int64) 静默归零。
+		auto readStoredNumber = [&](double &outDouble, asINT64 &outInt) -> bool {
+			switch( m_typeId )
+			{
+			case asTYPEID_BOOL: {
+				char localValue = 0;
+				memcpy(&localValue, &m_valueInt, sizeof(char));
+				outDouble = localValue ? 1.0 : 0.0;
+				outInt = localValue ? 1 : 0;
+				return true;
+			}
+			case asTYPEID_INT8: {
+				asINT8 localValue = 0;
+				memcpy(&localValue, &m_valueInt, sizeof(asINT8));
+				outDouble = double(localValue);
+				outInt = asINT64(localValue);
+				return true;
+			}
+			case asTYPEID_INT16: {
+				asINT16 localValue = 0;
+				memcpy(&localValue, &m_valueInt, sizeof(asINT16));
+				outDouble = double(localValue);
+				outInt = asINT64(localValue);
+				return true;
+			}
+			case asTYPEID_INT32: {
+				asINT32 localValue = 0;
+				memcpy(&localValue, &m_valueInt, sizeof(asINT32));
+				outDouble = double(localValue);
+				outInt = asINT64(localValue);
+				return true;
+			}
+			case asTYPEID_INT64: {
+				outDouble = double(m_valueInt);
+				outInt = m_valueInt;
+				return true;
+			}
+			case asTYPEID_UINT8: {
+				asBYTE localValue = 0;
+				memcpy(&localValue, &m_valueInt, sizeof(asBYTE));
+				outDouble = double(localValue);
+				outInt = asINT64(localValue);
+				return true;
+			}
+			case asTYPEID_UINT16: {
+				asWORD localValue = 0;
+				memcpy(&localValue, &m_valueInt, sizeof(asWORD));
+				outDouble = double(localValue);
+				outInt = asINT64(localValue);
+				return true;
+			}
+			case asTYPEID_UINT32: {
+				asDWORD localValue = 0;
+				memcpy(&localValue, &m_valueInt, sizeof(asDWORD));
+				outDouble = double(localValue);
+				outInt = asINT64(localValue);
+				return true;
+			}
+			case asTYPEID_UINT64: {
+				asQWORD localValue = 0;
+				memcpy(&localValue, &m_valueInt, sizeof(asQWORD));
+				outDouble = double(localValue);
+				outInt = asINT64(localValue);
+				return true;
+			}
+			case asTYPEID_FLOAT: {
+				float localValue = 0.0f;
+				memcpy(&localValue, &m_valueInt, sizeof(float));
+				outDouble = double(localValue);
+				outInt = asINT64(localValue);
+				return true;
+			}
+			case asTYPEID_DOUBLE: {
+				outDouble = m_valueFlt;
+				outInt = asINT64(m_valueFlt);
+				return true;
+			}
+			default:
+				if( m_typeId > asTYPEID_DOUBLE && (m_typeId & asTYPEID_MASK_OBJECT) == 0 )
+				{
+					int localValue = 0;
+					memcpy(&localValue, &m_valueInt, sizeof(int));
+					outDouble = double(localValue);
+					outInt = asINT64(localValue);
+					return true;
+				}
+				return false;
+			}
+		};
+
 		if( typeId == asTYPEID_DOUBLE )
 		{
-			if( m_typeId == asTYPEID_INT64 )
-				*(double*)value = double(m_valueInt);
-			else if (m_typeId == asTYPEID_BOOL)
+			double d = 0.0;
+			asINT64 i = 0;
+			if( !readStoredNumber(d, i) )
 			{
-				// Use memcpy instead of type cast to make sure the code is endianess agnostic
-				char localValue;
-				memcpy(&localValue, &m_valueInt, sizeof(char));
-				*(double*)value = localValue ? 1.0 : 0.0;
-			}
-			else if (m_typeId > asTYPEID_DOUBLE && (m_typeId & asTYPEID_MASK_OBJECT) == 0)
-			{
-				// Use memcpy instead of type cast to make sure the code is endianess agnostic
-				int localValue;
-				memcpy(&localValue, &m_valueInt, sizeof(int));
-				*(double*)value = double(localValue); // enums are 32bit
-			}
-			else
-			{
-				// The stored type is an object
-				// TODO: Check if the object has a conversion operator to a primitive value
 				*(double*)value = 0;
 				return false;
 			}
+			*(double*)value = d;
+			return true;
+		}
+		else if( typeId == asTYPEID_FLOAT )
+		{
+			double d = 0.0;
+			asINT64 i = 0;
+			if( !readStoredNumber(d, i) )
+			{
+				*(float*)value = 0.0f;
+				return false;
+			}
+			*(float*)value = float(d);
 			return true;
 		}
 		else if( typeId == asTYPEID_INT64 )
 		{
-			if( m_typeId == asTYPEID_DOUBLE )
-				*(asINT64*)value = asINT64(m_valueFlt);
-			else if (m_typeId == asTYPEID_BOOL)
+			double d = 0.0;
+			asINT64 i = 0;
+			if( !readStoredNumber(d, i) )
 			{
-				// Use memcpy instead of type cast to make sure the code is endianess agnostic
-				char localValue;
-				memcpy(&localValue, &m_valueInt, sizeof(char));
-				*(asINT64*)value = localValue ? 1 : 0;
-			}
-			else if (m_typeId > asTYPEID_DOUBLE && (m_typeId & asTYPEID_MASK_OBJECT) == 0)
-			{
-				// Use memcpy instead of type cast to make sure the code is endianess agnostic
-				int localValue;
-				memcpy(&localValue, &m_valueInt, sizeof(int));
-				*(asINT64*)value = localValue; // enums are 32bit
-			}
-			else
-			{
-				// The stored type is an object
-				// TODO: Check if the object has a conversion operator to a primitive value
 				*(asINT64*)value = 0;
 				return false;
 			}
+			*(asINT64*)value = i;
+			return true;
+		}
+		else if( typeId == asTYPEID_INT32 || typeId == asTYPEID_INT16 || typeId == asTYPEID_INT8 ||
+		         typeId == asTYPEID_UINT64 || typeId == asTYPEID_UINT32 || typeId == asTYPEID_UINT16 ||
+		         typeId == asTYPEID_UINT8 )
+		{
+			double d = 0.0;
+			asINT64 i = 0;
+			if( !readStoredNumber(d, i) )
+			{
+				int size = m_engine->GetSizeOfPrimitiveType(typeId);
+				memset(value, 0, size);
+				return false;
+			}
+			if( typeId == asTYPEID_INT32 )       *(asINT32*)value = asINT32(i);
+			else if( typeId == asTYPEID_INT16 )  *(asINT16*)value = asINT16(i);
+			else if( typeId == asTYPEID_INT8 )   *(asINT8*)value = asINT8(i);
+			else if( typeId == asTYPEID_UINT64 ) *(asQWORD*)value = asQWORD(i);
+			else if( typeId == asTYPEID_UINT32 ) *(asDWORD*)value = asDWORD(i);
+			else if( typeId == asTYPEID_UINT16 ) *(asWORD*)value = asWORD(i);
+			else                                 *(asBYTE*)value = asBYTE(i);
 			return true;
 		}
 		else if( typeId > asTYPEID_DOUBLE && (m_typeId & asTYPEID_MASK_OBJECT) == 0 )
 		{
-			// The desired type is an enum. These are always 32bit integers
-			if( m_typeId == asTYPEID_DOUBLE )
-				*(int*)value = int(m_valueFlt);
-			else if( m_typeId == asTYPEID_INT64 )
-				*(int*)value = int(m_valueInt);
-			else if (m_typeId == asTYPEID_BOOL)
+			double d = 0.0;
+			asINT64 i = 0;
+			if( !readStoredNumber(d, i) )
 			{
-				// Use memcpy instead of type cast to make sure the code is endianess agnostic
-				char localValue;
-				memcpy(&localValue, &m_valueInt, sizeof(char));
-				*(int*)value = localValue ? 1 : 0;
-			}
-			else if (m_typeId > asTYPEID_DOUBLE && (m_typeId & asTYPEID_MASK_OBJECT) == 0)
-			{
-				// Use memcpy instead of type cast to make sure the code is endianess agnostic
-				int localValue;
-				memcpy(&localValue, &m_valueInt, sizeof(int));
-				*(int*)value = localValue; // enums are 32bit
-			}
-			else
-			{
-				// The stored type is an object
-				// TODO: Check if the object has a conversion operator to a primitive value
 				*(int*)value = 0;
 				return false;
 			}
+			*(int*)value = int(i);
 			return true;
 		}
 		else if( typeId == asTYPEID_BOOL )
