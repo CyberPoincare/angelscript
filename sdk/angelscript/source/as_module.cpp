@@ -1588,8 +1588,13 @@ void asCModule::ReplaceFuncDef(asCFuncdefType* type, asCFuncdefType* newType)
 // internal
 asCTypeInfo *asCModule::GetType(const asCString &type, asSNameSpace *ns) const
 {
+	return GetType(asSNameSpaceNamePair(ns, type));
+}
+
+asCTypeInfo *asCModule::GetType(const asSNameSpaceNamePair &key) const
+{
 	asSMapNode<asSNameSpaceNamePair, asCTypeInfo*>* result = 0;
-	if(m_typeLookup.MoveTo(&result, asSNameSpaceNamePair(ns, type)))
+	if(m_typeLookup.MoveTo(&result, key))
 	{
 		return result->value;
 	}

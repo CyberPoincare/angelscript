@@ -197,6 +197,7 @@ public:
 	int                GetNextImportedFunctionId();
 	asCScriptFunction *GetImportedFunction(int funcId) const;
 	asCTypeInfo       *GetType(const asCString &type, asSNameSpace *ns) const;
+	asCTypeInfo       *GetType(const asSNameSpaceNamePair &key) const;
 	asCObjectType     *GetObjectType(const char *type, asSNameSpace *ns) const;
 	asCGlobalProperty *AllocateGlobalProperty(const char *name, const asCDataType &dt, asSNameSpace *ns);
 	void               UninitializeGlobalProp(asCGlobalProperty *prop);

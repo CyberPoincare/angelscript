@@ -1289,13 +1289,17 @@ bool asCBuilder::DoesGlobalPropertyExist(const char *prop, asSNameSpace *ns, asC
 			return true;
 		}
 
+		// 全局变量、函数和类型的同一次回退查找只构造一次键。不能缓存命中或歧义结果，
+		// 之后的编译可能已经发布、撤销或重新限定模块。
+		const asSNameSpaceNamePair lookup(ns, prop);
 		asCGlobalProperty *classPathProperty = 0;
 		for( asUINT n = engine->classPathModules.GetLength(); n-- > 0; )
 		{
 			asCModule *classPathModule = engine->classPathModules[n];
 			if( classPathModule == 0 || classPathModule == module )
 				continue;
-			globProp = classPathModule->m_scriptGlobals.GetFirst(ns, prop);
+			const asCArray<asUINT> &indexes = classPathModule->m_scriptGlobals.GetIndexes(lookup);
+			globProp = indexes.GetLength() ? classPathModule->m_scriptGlobals.Get(indexes[0]) : 0;
 			if( globProp == 0 )
 				continue;
 			if( classPathProperty != 0 && classPathProperty != globProp )
@@ -6101,6 +6105,7 @@ void asCBuilder::GetFunctionDescriptions(const char *name, asCArray<int> &funcs,
 		else
 		{
 			asCModule *foundModule = 0;
+			const asSNameSpaceNamePair lookup(ns, name);
 			asCArray<int> classPathFunctions;
 			bool ambiguous = false;
 			for( asUINT m = engine->classPathModules.GetLength(); m-- > 0; )
@@ -6108,7 +6113,7 @@ void asCBuilder::GetFunctionDescriptions(const char *name, asCArray<int> &funcs,
 				asCModule *classPathModule = engine->classPathModules[m];
 				if( classPathModule == 0 || classPathModule == module )
 					continue;
-				const asCArray<unsigned int> &classPathIndexes = classPathModule->m_globalFunctions.GetIndexes(ns, name);
+				const asCArray<unsigned int> &classPathIndexes = classPathModule->m_globalFunctions.GetIndexes(lookup);
 				if( classPathIndexes.GetLength() == 0 )
 					continue;
 				if( foundModule != 0 && foundModule != classPathModule )
@@ -7137,12 +7142,13 @@ asCTypeInfo *asCBuilder::GetType(const char *type, asSNameSpace *ns, asCObjectTy
 			if( engine->GetClassPathSymbolModule(type, ns, &symbolModule) )
 				return symbolModule != 0 && symbolModule != module ? symbolModule->GetType(type, ns) : 0;
 
+			const asSNameSpaceNamePair lookup(ns, type);
 			for( asUINT n = engine->classPathModules.GetLength(); n-- > 0; )
 			{
 				asCModule *classPathModule = engine->classPathModules[n];
 				if( classPathModule == 0 || classPathModule == module )
 					continue;
-				asCTypeInfo *candidate = classPathModule->GetType(type, ns);
+				asCTypeInfo *candidate = classPathModule->GetType(lookup);
 				if( candidate == 0 )
 					continue;
 				if( ti != 0 && ti != candidate )

@@ -125,6 +125,8 @@ public:
 	const T* GetLast() const;
 
 	const asCArray<asUINT> &GetIndexes(const asSNameSpace *ns, const asCString &name) const;
+	// 移植版类路径查找在一次遍历中共用查询键，仍然逐个访问各模块当前的符号表。
+	const asCArray<asUINT> &GetIndexes(const asSNameSpaceNamePair &key) const;
 
 	asUINT   Put(T* entry);
 
@@ -209,7 +211,12 @@ int asCSymbolTable<T>::GetFirstIndex(
 template<class T>
 const asCArray<asUINT> &asCSymbolTable<T>::GetIndexes(const asSNameSpace *ns, const asCString &name) const
 {
-	asSNameSpaceNamePair key(ns, name);
+	return GetIndexes(asSNameSpaceNamePair(ns, name));
+}
+
+template<class T>
+const asCArray<asUINT> &asCSymbolTable<T>::GetIndexes(const asSNameSpaceNamePair &key) const
+{
 
 	asSMapNode<asSNameSpaceNamePair, asCArray<asUINT> > *cursor;
 	if( m_map.MoveTo(&cursor, key) )
