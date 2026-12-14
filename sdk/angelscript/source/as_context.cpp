@@ -3573,6 +3573,9 @@ int asCContext::GetLineNumber(asUINT stackLevel, int *column, const char **secti
 		func = m_currentFunction;
 		if( func->scriptData == 0 ) return 0;
 		bytePos = m_regs.programPointer;
+		// Starsector 定制：调用未进入被调函数时，清理实参需要返回地址，栈顶诊断仍应指向调用行。
+		if( m_needToCleanupArgs && bytePos && bytePos > func->scriptData->byteCode.AddressOf() )
+			--bytePos;
 	}
 	else
 	{
@@ -6795,7 +6798,11 @@ void asCContext::SetInternalException(const char *descr, bool allowCatch)
 
 	if( m_currentFunction->scriptData )
 	{
-		m_exceptionLine    = m_currentFunction->GetLineNumber(int(m_regs.programPointer - m_currentFunction->scriptData->byteCode.AddressOf()), &m_exceptionSectionIdx);
+		// Starsector 定制：与 GetLineNumber 的失败调用栈顶一致，不回退实际 PC 或改变异常处理范围。
+		int position = int(m_regs.programPointer - m_currentFunction->scriptData->byteCode.AddressOf());
+		if( m_needToCleanupArgs && position > 0 )
+			--position;
+		m_exceptionLine    = m_currentFunction->GetLineNumber(position, &m_exceptionSectionIdx);
 		m_exceptionColumn  = m_exceptionLine >> 20;
 		m_exceptionLine   &= 0xFFFFF;
 	}
