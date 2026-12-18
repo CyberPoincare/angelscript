@@ -1989,7 +1989,7 @@ void asCReader::ReadTypeDeclaration(asCTypeInfo *type, int phase, bool *isExtern
 						{
 							// Destroy the function without releasing any references
 							if( func->id == func->signatureId )
-								engine->signatureIds.RemoveValue(func);
+								engine->RemoveSignatureId(func);
 							func->id = 0;
 							if( func->scriptData )
 								func->scriptData->byteCode.SetLength(0);

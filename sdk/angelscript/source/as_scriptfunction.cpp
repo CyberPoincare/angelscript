@@ -1100,19 +1100,23 @@ void asCScriptFunction::ComputeSignatureId()
 	// function name, return type, and parameter types. The object
 	// type for methods is not used, so that class methods and
 	// interface methods match each other.
-	for( asUINT n = 0; n < engine->signatureIds.GetLength(); n++ )
+	// Starsector 定制：IsSignatureEqual 首先比较名称。不能再按对象类型或命名空间分组，
+	// 否则接口和实现可能得到不同的签名编号。
+	asSMapNode<asCString, asCScriptEngine::SignatureList> *cursor;
+	if( !engine->signatureIndexAvailable || engine->signatureIdsByName.MoveTo(&cursor, name) )
 	{
-		if( !IsSignatureEqual(engine->signatureIds[n]) ) continue;
-
-		// We don't need to increment the reference counter here, because
-		// asCScriptEngine::FreeScriptFunctionId will maintain the signature
-		// id as the function is freed.
-		signatureId = engine->signatureIds[n]->signatureId;
-		return;
+		const asCScriptEngine::SignatureList &candidates =
+			engine->signatureIndexAvailable ? cursor->value : engine->signatureIds;
+		for( asUINT n = 0; n < candidates.GetLength(); n++ )
+		{
+			if( !IsSignatureEqual(candidates[n]) ) continue;
+			signatureId = candidates[n]->signatureId;
+			return;
+		}
 	}
 
 	signatureId = id;
-	engine->signatureIds.PushLast(this);
+	engine->AddSignatureId(this);
 }
 
 // internal

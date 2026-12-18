@@ -306,6 +306,8 @@ public:
 	int  GetNextScriptFunctionId();
 	void AddScriptFunction(asCScriptFunction *func);
 	void RemoveScriptFunction(asCScriptFunction *func);
+	void AddSignatureId(asCScriptFunction *func);
+	void RemoveSignatureId(asCScriptFunction *func);
 	void RemoveFuncdef(asCFuncdefType *func);
 
 	int ConfigError(int err, const char *funcName, const char *arg1, const char *arg2);
@@ -397,7 +399,11 @@ public:
 	// Stores all functions, i.e. registered functions, script functions, class methods, behaviours, etc.
 	asCArray<asCScriptFunction *> scriptFunctions;       // doesn't increase ref count
 	asCArray<int>                 freeScriptFunctionIds;
-	asCArray<asCScriptFunction *> signatureIds;
+	// Starsector 定制：按函数名保留原顺序的签名代表，不增加函数引用。
+	typedef asCArray<asCScriptFunction *> SignatureList;
+	SignatureList signatureIds;
+	asCMap<asCString, SignatureList> signatureIdsByName;
+	bool signatureIndexAvailable;
 
 	// An array with all module imported functions
 	asCArray<sBindInfo *>  importedFunctions; // doesn't increase ref count
@@ -444,6 +450,7 @@ public:
 
 	// Stores the names of the script sections for debugging purposes
 	asCArray<asCString *> scriptSectionNames;
+	asCMap<asCStringPointer, int> scriptSectionIndex;
 
 	// Type identifiers
 	mutable int                             typeIdSeqNbr;

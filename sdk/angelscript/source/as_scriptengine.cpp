@@ -842,6 +842,8 @@ asCScriptEngine::asCScriptEngine()
 	// Reserve function id 0 for no function
 	scriptFunctions.PushLast(0);
 
+	signatureIndexAvailable = true;
+
 	// Reserve the first typeIds for the primitive types
 	typeIdSeqNbr = asTYPEID_DOUBLE + 1;
 
@@ -1029,6 +1031,8 @@ asCScriptEngine::~asCScriptEngine()
 		}
 	scriptFunctionLookupEpoch.store(nextScriptFunctionLookupEpoch(), std::memory_order_release);
 	scriptFunctions.SetLength(0);
+	signatureIds.SetLength(0);
+	signatureIdsByName.EraseAll();
 
 	// Increase the internal ref count for these builtin object types, so the destructor is not called incorrectly
 	scriptTypeBehaviours.AddRefInternal();
@@ -1056,6 +1060,7 @@ asCScriptEngine::~asCScriptEngine()
 	}
 
 	// Free the script section names
+	scriptSectionIndex.EraseAll();
 	for( asUINT n = 0; n < scriptSectionNames.GetLength(); n++ )
 		asDELETE(scriptSectionNames[n],asCString);
 	scriptSectionNames.SetLength(0);
@@ -6650,6 +6655,37 @@ void asCScriptEngine::AddScriptFunction(asCScriptFunction *func)
 	scriptFunctionLookupEpoch.store(nextScriptFunctionLookupEpoch(), std::memory_order_release);
 }
 
+// Starsector 定制：大量脚本在同一引擎按需装载。只对同名候选做完整签名比较，
+// 卸载时仍按原 scriptFunctions 槽位顺序选替代者，字节码还原失败也走同一移除入口。
+void asCScriptEngine::AddSignatureId(asCScriptFunction *func)
+{
+	// 保留 SDK 的签名代表表。附加索引分配失败时，当前引擎退回原来的有序查找。
+	signatureIds.PushLast(func);
+	if( !signatureIndexAvailable ) return;
+	asSMapNode<asCString, SignatureList> *cursor;
+	if( signatureIdsByName.MoveTo(&cursor, func->name) ||
+	    (signatureIdsByName.Insert(func->name, SignatureList()) == 0 &&
+	     signatureIdsByName.MoveTo(&cursor, func->name)) )
+	{
+		asUINT oldLength = cursor->value.GetLength();
+		cursor->value.PushLast(func);
+		if( cursor->value.GetLength() > oldLength ) return;
+	}
+	signatureIndexAvailable = false;
+	signatureIdsByName.EraseAll();
+}
+
+void asCScriptEngine::RemoveSignatureId(asCScriptFunction *func)
+{
+	signatureIds.RemoveValue(func);
+	if( !signatureIndexAvailable ) return;
+	asSMapNode<asCString, SignatureList> *cursor;
+	if( !signatureIdsByName.MoveTo(&cursor, func->name) ) return;
+	cursor->value.RemoveValue(func);
+	if( cursor->value.GetLength() == 0 )
+		signatureIdsByName.Erase(cursor);
+}
+
 void asCScriptEngine::RemoveScriptFunction(asCScriptFunction *func)
 {
 	const std::lock_guard<std::recursive_mutex> metadataLock(gcMetadataMutex);
@@ -6697,7 +6733,7 @@ void asCScriptEngine::RemoveScriptFunction(asCScriptFunction *func)
 			if( func->signatureId == id )
 			{
 				// Remove the signature id
-				signatureIds.RemoveValue(func);
+				RemoveSignatureId(func);
 
 				// Update all functions using the signature id
 				int newSigId = 0;
@@ -6708,7 +6744,7 @@ void asCScriptEngine::RemoveScriptFunction(asCScriptFunction *func)
 						if( newSigId == 0 )
 						{
 							newSigId = scriptFunctions[n]->id;
-							signatureIds.PushLast(scriptFunctions[n]);
+							AddSignatureId(scriptFunctions[n]);
 						}
 
 						scriptFunctions[n]->signatureId = newSigId;
@@ -7312,11 +7348,21 @@ int asCScriptEngine::GetScriptSectionNameIndex(const char *name)
 	//       the same script section names will be reused instead of there always being new
 	//       names. Is this assumption valid? Do we need to add reference counting?
 
-	// Store the script section names for future reference
-	for( asUINT n = 0; n < scriptSectionNames.GetLength(); n++ )
+	// Starsector 定制：原数组保持调试段编号与字符串地址。只在当前引擎内索引完整段名。
+	asSMapNode<asCStringPointer, int> *cursor;
+	if( scriptSectionIndex.MoveTo(&cursor, asCStringPointer(name, strlen(name))) )
 	{
-		if( scriptSectionNames[n]->Compare(name) == 0 )
+		int index = cursor->value;
+		RELEASEEXCLUSIVE(engineRWLock);
+		return index;
+	}
+
+	// 索引仅借用已入表的字符串。若索引分配失败，缺失项仍可经原数组查找。
+	if( asUINT(scriptSectionIndex.GetCount()) != scriptSectionNames.GetLength() )
+	{
+		for( asUINT n = 0; n < scriptSectionNames.GetLength(); n++ )
 		{
+			if( scriptSectionNames[n]->Compare(name) != 0 ) continue;
 			RELEASEEXCLUSIVE(engineRWLock);
 			return n;
 		}
@@ -7324,7 +7370,14 @@ int asCScriptEngine::GetScriptSectionNameIndex(const char *name)
 
 	asCString *str = asNEW(asCString)(name);
 	if( str )
+	{
+		asUINT index = scriptSectionNames.GetLength();
 		scriptSectionNames.PushLast(str);
+		if( scriptSectionNames.GetLength() > index )
+			scriptSectionIndex.Insert(asCStringPointer(str), int(index));
+		else
+			asDELETE(str,asCString);
+	}
 	int r = int(scriptSectionNames.GetLength()-1);
 
 	RELEASEEXCLUSIVE(engineRWLock);
